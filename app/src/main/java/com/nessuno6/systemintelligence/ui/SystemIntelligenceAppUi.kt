@@ -382,12 +382,19 @@ private fun HomeTab(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    OneUiCapsuleButton(
-                        text = if (state.progress.isRunning) "Indexing..." else "Index Now",
-                        enabled = !state.progress.isRunning,
-                        onClick = { viewModel.triggerManualIndex() },
-                    )
+                    if (state.progress.isRunning) {
+                        OneUiCapsuleButton(
+                            text = "Stop Indexing",
+                            onClick = { viewModel.stopIndexing() },
+                        )
+                    } else {
+                        OneUiCapsuleButton(
+                            text = "Index Now",
+                            onClick = { viewModel.triggerManualIndex() },
+                        )
+                    }
                 }
             }
         }

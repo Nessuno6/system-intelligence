@@ -217,6 +217,10 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         NighttimeScheduler.triggerManualIndexNow(ctx, onlySource)
     }
 
+    fun stopIndexing() {
+        NighttimeScheduler.stopActiveIndexing(ctx)
+    }
+
     fun onSearchQueryChanged(query: String) {
         _state.update { it.copy(searchQuery = query, selectedPersonId = null) }
         runSearchDebounced()

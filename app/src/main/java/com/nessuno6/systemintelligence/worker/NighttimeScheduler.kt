@@ -122,6 +122,11 @@ object NighttimeScheduler {
         )
     }
 
+    fun stopActiveIndexing(context: Context) {
+        com.nessuno6.systemintelligence.indexer.IndexingCoordinator.requestStop()
+        WorkManager.getInstance(context.applicationContext).cancelUniqueWork(MANUAL_WORK_NAME)
+    }
+
     fun formatWindow(startHour: Int, endHour: Int): String =
         "${startHour.toString().padStart(2, '0')}:00 – ${endHour.toString().padStart(2, '0')}:00"
 }

@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class IndexingProgress(
     val isRunning: Boolean = false,
@@ -33,6 +34,15 @@ object IndexingCoordinator {
     private val _progress = MutableStateFlow(IndexingProgress())
     val progress: StateFlow<IndexingProgress> = _progress.asStateFlow()
 
+    private val stopRequested = AtomicBoolean(false)
+
+    fun requestStop() {
+        stopRequested.set(true)
+        if (_progress.value.isRunning) {
+            _progress.value = _progress.value.copy(phase = "Stopping...")
+        }
+    }
+
     suspend fun runFullIndex(
         context: Context,
         trigger: String,
@@ -40,6 +50,8 @@ object IndexingCoordinator {
         shouldContinue: () -> Boolean,
     ): IndexingProgress {
         if (_progress.value.isRunning) return _progress.value
+        stopRequested.set(false)
+        val canContinue: () -> Boolean = { !stopRequested.get() && shouldContinue() }
 
         val appCtx = context.applicationContext
         val db = IndexDatabase.getInstance(appCtx)
@@ -83,19 +95,19 @@ object IndexingCoordinator {
             val runCalendar = (onlySource == null && prefs.indexCalendar) || onlySource == "calendar"
             val runNotifications = (onlySource == null && prefs.indexNotifications24h) || onlySource == "notifications"
 
-            if (runNotifications && shouldContinue()) {
+            if (runNotifications && canContinue()) {
                 updateProgress("Refreshing 24h notification history...", totalScanned, totalEmbedded)
                 db.pruneNotificationsOlderThan24Hours()
             }
 
-            if (runPhotos && shouldContinue()) {
+            if (runPhotos && canContinue()) {
                 updateProgress("Scanning photos, EXIF & OCR...", totalScanned, totalEmbedded)
                 val photoStart = System.currentTimeMillis()
                 var batchPhotos = 0
                 val photoCount = PhotoVideoIndexer(appCtx, db).indexAll(
                     enableOcr = prefs.enablePhotoOcr,
                     enableFaces = prefs.enableFaceDetection,
-                    shouldContinue = shouldContinue,
+                    shouldContinue = canContinue,
                 ) { msg ->
                     batchPhotos += 25
                     updateProgress(msg, totalScanned + batchPhotos, totalEmbedded)
@@ -112,12 +124,12 @@ object IndexingCoordinator {
                 totalScanned += photoCount
             }
 
-            if (runFiles && shouldContinue()) {
+            if (runFiles && canContinue()) {
                 updateProgress("Scanning files & documents...", totalScanned, totalEmbedded)
                 val fileStart = System.currentTimeMillis()
                 var batchFiles = 0
                 val fileCount = FileDocumentIndexer(appCtx, db).indexAll(
-                    shouldContinue = shouldContinue,
+                    shouldContinue = canContinue,
                 ) { msg ->
                     batchFiles += 40
                     updateProgress(msg, totalScanned + batchFiles, totalEmbedded)
@@ -130,24 +142,24 @@ object IndexingCoordinator {
                 totalScanned += fileCount
             }
 
-            if ((runApps || runContacts) && shouldContinue()) {
+            if ((runApps || runContacts) && canContinue()) {
                 updateProgress("Scanning apps & contacts...", totalScanned, totalEmbedded)
                 totalScanned += AppContactIndexer(appCtx, db).indexAll(
                     includeApps = runApps,
                     includeContacts = runContacts,
-                    shouldContinue = shouldContinue,
+                    shouldContinue = canContinue,
                 ) { msg ->
                     updateProgress(msg, totalScanned, totalEmbedded)
                 }
             }
 
-            if (runCalendar && shouldContinue()) {
+            if (runCalendar && canContinue()) {
                 updateProgress("Scanning calendar events...", totalScanned, totalEmbedded)
-                totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
+                totalScanned += CalendarIndexer(appCtx, db).indexAll(canContinue)
             }
 
             // High-precision ArcFace ResNet-50 (512-dim) face recognition backfill + avatar self-healing
-            if (runPhotos && prefs.enableFaceDetection && shouldContinue()) {
+            if (runPhotos && prefs.enableFaceDetection && canContinue()) {
                 val pendingFaces = db.getPhotosNeedingFaceScan(limit = 250)
                 ArcFaceEngine(appCtx).use { arcFace ->
                     val arcReady = arcFace.ensureReady()
@@ -163,7 +175,7 @@ object IndexingCoordinator {
                                     totalEmbedded,
                                 )
                                 for ((idx, pair) in pendingFaces.withIndex()) {
-                                    if (!shouldContinue()) break
+                                    if (!canContinue()) break
                                     val (itemId, uriStr) = pair
                                     runCatching {
                                         val uri = Uri.parse(uriStr)
@@ -199,12 +211,12 @@ object IndexingCoordinator {
             }
 
             // Generate concise short descriptions for files & photos (for Wayfinder / client apps)
-            if (shouldContinue()) {
+            if (canContinue()) {
                 val undescribed = db.getItemsNeedingDescriptions(limit = 150)
                 if (undescribed.isNotEmpty()) {
                     updateProgress("Generating file descriptions (${undescribed.size} items)...", totalScanned, totalEmbedded)
                     for ((idx, item) in undescribed.withIndex()) {
-                        if (!shouldContinue()) break
+                        if (!canContinue()) break
                         val desc = FileDescriptionEngine.generateDescription(
                             item = item,
                             preferAi = prefs.enableNpuEmbeddings && idx < 40,
@@ -216,7 +228,7 @@ object IndexingCoordinator {
                 }
             }
 
-            if (prefs.enableNpuEmbeddings && shouldContinue()) {
+            if (prefs.enableNpuEmbeddings && canContinue()) {
                 updateProgress("Warming up ${npuInfo.vendor.displayName}...", totalScanned, totalEmbedded)
                 NpuEmbeddingEngine(appCtx).use { engine ->
                     val embStatus = engine.acquireReady()
@@ -236,13 +248,13 @@ object IndexingCoordinator {
                         val embedBatchStart = System.currentTimeMillis()
                         var quotaPaused = false
 
-                        while (totalEmbedded < maxPerRun && shouldContinue() && !quotaPaused) {
+                        while (totalEmbedded < maxPerRun && canContinue() && !quotaPaused) {
                             val pending = db.getItemsNeedingEmbeddings(limit = 100)
                             if (pending.isEmpty()) break
 
                             for ((idx, item) in pending.withIndex()) {
-                                if (!shouldContinue()) {
-                                    status = "Paused (unplugged or outside night window)"
+                                if (!canContinue()) {
+                                    status = if (stopRequested.get()) "Stopped by user" else "Paused (unplugged or outside night window)"
                                     break
                                 }
                                 val textForEmbedding = buildString {
@@ -303,7 +315,9 @@ object IndexingCoordinator {
                 }
             }
 
-            if (!shouldContinue() && status == "Completed") {
+            if (stopRequested.get()) {
+                status = "Stopped by user"
+            } else if (!shouldContinue() && status == "Completed") {
                 status = "Paused (unplugged or outside night window)"
             }
         } catch (ce: CancellationException) {
