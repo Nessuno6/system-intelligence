@@ -2,31 +2,33 @@ package com.nessuno6.systemintelligence.indexer
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Rect
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.face.FaceLandmark
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.PersonCluster
-import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.npu.MobileFaceNetEngine
 import kotlinx.coroutines.tasks.await
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.abs
-import kotlin.math.sqrt
+import kotlin.math.atan2
 
 /**
- * High-accuracy 100% on-device face detection & clustering for Gallery photos.
- * Uses ML Kit Face Detection in PERFORMANCE_MODE_ACCURATE + LANDMARK_MODE_ALL,
- * prefers deep NPU multimodal embeddings via [NpuEmbeddingEngine] when available,
- * and falls back to a 192-dim RGB + edge-gradient facial descriptor.
+ * Dedicated on-device face recognition & clustering for Gallery photos:
+ * - ML Kit Face Detection in PERFORMANCE_MODE_ACCURATE + LANDMARK_MODE_ALL
+ * - Eye-landmark horizontal alignment (de-tilting rotated heads)
+ * - MobileFaceNet (`mobilefacenet.tflite`) 192-dim identity embeddings via LiteRT 2.3.0
+ * - Running L2-normalized centroid clustering for high identity accuracy across lighting & angles
  */
 class FaceIndexer(
     private val context: Context,
     private val db: IndexDatabase,
-    private val npuEngine: NpuEmbeddingEngine? = null,
+    private val faceNet: MobileFaceNetEngine? = null,
 ) : AutoCloseable {
 
     private val detector: FaceDetector = FaceDetection.getClient(
@@ -44,6 +46,9 @@ class FaceIndexer(
     }
 
     suspend fun indexFacesInBitmap(itemId: String, bitmap: Bitmap): List<String> {
+        val engine = faceNet ?: return emptyList()
+        if (!engine.ensureReady()) return emptyList()
+
         val faces = runCatching {
             detector.process(InputImage.fromBitmap(bitmap, 0)).await()
         }.getOrDefault(emptyList())
@@ -53,61 +58,57 @@ class FaceIndexer(
         val matchedNamedPeople = LinkedHashSet<String>()
 
         for (face in faces.take(8)) {
-            val crop = cropFaceSquare(bitmap, face.boundingBox) ?: continue
-            try {
-                // Pass a dedicated copy to NPU ImagePart because ImagePart.close() recycles its bitmap!
-                val npuVec = if (npuEngine != null) {
-                    val npuCopy = crop.copy(Bitmap.Config.ARGB_8888, false)
-                    try {
-                        npuEngine.embedFaceCrop(npuCopy)
-                    } finally {
-                        if (!npuCopy.isRecycled) npuCopy.recycle()
-                    }
-                } else {
-                    null
-                }
-                val descriptor = npuVec ?: computeRichFaceDescriptor(crop)
-                val threshold = if (npuVec != null) NPU_MATCH_THRESHOLD else LOCAL_MATCH_THRESHOLD
+            // Skip tiny/blurry background faces or extreme profiles (> 42 deg yaw)
+            if (face.boundingBox.width() < 48 || face.boundingBox.height() < 48) continue
+            if (kotlin.math.abs(face.headEulerAngleY) > 42f) continue
 
-                var bestPersonId = -1L
-                var bestPersonName = ""
-                var bestIsNamed = false
-                var bestAvatarPath = ""
+            val aligned = cropAndAlignFace(bitmap, face) ?: continue
+            try {
+                val embedding = engine.embedFace(aligned) ?: continue
+
+                var bestIdx = -1
                 var bestSim = -1.0
 
-                for ((person, storedDesc) in existing) {
-                    if (storedDesc == null || storedDesc.size != descriptor.size) continue
-                    val sim = IndexDatabase.cosineSimilarity(descriptor, storedDesc)
+                for (i in existing.indices) {
+                    val storedDesc = existing[i].second ?: continue
+                    if (storedDesc.size != embedding.size) continue
+                    val sim = IndexDatabase.cosineSimilarity(embedding, storedDesc)
                     if (sim > bestSim) {
                         bestSim = sim
-                        bestPersonId = person.id
-                        bestPersonName = person.name
-                        bestIsNamed = person.isNamed
-                        bestAvatarPath = person.avatarPath
+                        bestIdx = i
                     }
                 }
 
-                if (bestPersonId > 0L && bestSim >= threshold) {
-                    // Self-heal missing or 0-byte avatars automatically
-                    val existingFile = bestAvatarPath.takeIf { it.isNotBlank() }?.let(::File)
+                if (bestIdx >= 0 && bestSim >= MOBILEFACENET_MATCH_THRESHOLD) {
+                    val (person, oldCentroid) = existing[bestIdx]
+                    // Self-heal missing or 0-byte avatars
+                    val existingFile = person.avatarPath.takeIf { it.isNotBlank() }?.let(::File)
                     if (existingFile == null || !existingFile.exists() || existingFile.length() == 0L) {
-                        val healed = File(facesDir, "face_${System.currentTimeMillis()}_p$bestPersonId.jpg")
-                        if (saveCropJpeg(crop, healed)) {
-                            db.updatePersonAvatarPath(bestPersonId, healed.absolutePath)
+                        val healed = File(facesDir, "face_${System.currentTimeMillis()}_p${person.id}.jpg")
+                        if (saveCropJpeg(aligned, healed)) {
+                            db.updatePersonAvatarPath(person.id, healed.absolutePath)
                         }
                     }
-                    db.linkPhotoFace(itemId, bestPersonId, bestSim.toFloat())
-                    if (bestIsNamed && bestPersonName.isNotBlank()) {
-                        matchedNamedPeople += bestPersonName
+
+                    // Update running centroid for stronger multi-angle recognition
+                    if (oldCentroid != null) {
+                        val updated = blendAndNormalize(oldCentroid, embedding, person.photoCount)
+                        db.updatePersonDescriptor(person.id, updated)
+                        existing[bestIdx] = person.copy(photoCount = person.photoCount + 1) to updated
+                    }
+
+                    db.linkPhotoFace(itemId, person.id, bestSim.toFloat())
+                    if (person.isNamed && person.name.isNotBlank()) {
+                        matchedNamedPeople += person.name
                     }
                 } else {
                     val nextNum = existing.size + 1
                     val avatarFile = File(facesDir, "face_${System.currentTimeMillis()}_$nextNum.jpg")
-                    saveCropJpeg(crop, avatarFile)
+                    saveCropJpeg(aligned, avatarFile)
                     val newId = db.createPerson(
                         name = "Person $nextNum",
                         avatarPath = avatarFile.absolutePath,
-                        descriptor = descriptor,
+                        descriptor = embedding,
                     )
                     if (newId > 0L) {
                         db.linkPhotoFace(itemId, newId, 1.0f)
@@ -117,20 +118,16 @@ class FaceIndexer(
                             avatarPath = avatarFile.absolutePath,
                             photoCount = 1,
                             isNamed = false,
-                        ) to descriptor
+                        ) to embedding
                     }
                 }
             } finally {
-                crop.recycle()
+                if (!aligned.isRecycled) aligned.recycle()
             }
         }
         return matchedNamedPeople.toList()
     }
 
-    /**
-     * Repairs any existing person cluster whose avatar JPEG is missing or 0 bytes
-     * by re-cropping a face from one of their linked photos.
-     */
     suspend fun repairEmptyAvatars() {
         val broken = db.getPeople().filter { p ->
             val f = p.avatarPath.takeIf { it.isNotBlank() }?.let(::File)
@@ -158,7 +155,7 @@ class FaceIndexer(
                         detector.process(InputImage.fromBitmap(bmp, 0)).await()
                     }.getOrDefault(emptyList())
                     val firstFace = faces.firstOrNull() ?: continue
-                    val crop = cropFaceSquare(bmp, firstFace.boundingBox) ?: continue
+                    val crop = cropAndAlignFace(bmp, firstFace) ?: continue
                     try {
                         val healed = File(facesDir, "face_${System.currentTimeMillis()}_p${person.id}.jpg")
                         if (saveCropJpeg(crop, healed)) {
@@ -179,7 +176,7 @@ class FaceIndexer(
         if (crop.isRecycled) return false
         return runCatching {
             FileOutputStream(target).use { out ->
-                val ok = crop.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                val ok = crop.compress(Bitmap.CompressFormat.JPEG, 90, out)
                 out.flush()
                 ok && target.length() > 0L
             }
@@ -191,73 +188,56 @@ class FaceIndexer(
     }
 
     companion object {
-        private const val NPU_MATCH_THRESHOLD = 0.85
-        private const val LOCAL_MATCH_THRESHOLD = 0.90
+        // MobileFaceNet 192-dim L2-normalized cosine similarity threshold
+        private const val MOBILEFACENET_MATCH_THRESHOLD = 0.62
 
-        private fun cropFaceSquare(src: Bitmap, box: Rect): Bitmap? {
-            val padX = (box.width() * 0.24f).toInt()
-            val padY = (box.height() * 0.28f).toInt()
+        private fun blendAndNormalize(oldCentroid: FloatArray, newVec: FloatArray, oldCount: Int): FloatArray {
+            val weightOld = oldCount.coerceIn(1, 20).toFloat()
+            val blended = FloatArray(oldCentroid.size) { i ->
+                (oldCentroid[i] * weightOld + newVec[i]) / (weightOld + 1f)
+            }
+            return MobileFaceNetEngine.l2Normalize(blended)
+        }
+
+        /**
+         * Crops the face with tight framing and rotates it so the left and right eyes
+         * sit horizontally (standard alignment expected by MobileFaceNet).
+         */
+        private fun cropAndAlignFace(src: Bitmap, face: Face): Bitmap? {
+            val box: Rect = face.boundingBox
+            val padX = (box.width() * 0.14f).toInt()
+            val padY = (box.height() * 0.18f).toInt()
             val left = (box.left - padX).coerceIn(0, src.width - 1)
             val top = (box.top - padY).coerceIn(0, src.height - 1)
             val right = (box.right + padX).coerceIn(left + 1, src.width)
             val bottom = (box.bottom + padY).coerceIn(top + 1, src.height)
             val w = right - left
             val h = bottom - top
-            if (w < 28 || h < 28) return null
+            if (w < 32 || h < 32) return null
+
             val raw = Bitmap.createBitmap(src, left, top, w, h)
-            val scaled = Bitmap.createScaledBitmap(raw, 128, 128, true)
-            if (scaled !== raw) raw.recycle()
-            return scaled
-        }
+            val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
+            val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
 
-        /**
-         * 192-dim L2-normalized spatial luminance + chroma + edge-gradient descriptor
-         * over an 8x8 grid (3 channels per cell: centered luma, chroma R-B, local edge magnitude).
-         */
-        fun computeRichFaceDescriptor(faceCrop: Bitmap): FloatArray {
-            val grid = 8
-            val tiny = Bitmap.createScaledBitmap(faceCrop, grid, grid, true)
-            val lumaGrid = FloatArray(grid * grid)
-            val chromaGrid = FloatArray(grid * grid)
-            var lumaSum = 0f
-            try {
-                for (y in 0 until grid) {
-                    for (x in 0 until grid) {
-                        val px = tiny.getPixel(x, y)
-                        val r = Color.red(px).toFloat()
-                        val g = Color.green(px).toFloat()
-                        val b = Color.blue(px).toFloat()
-                        val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                        lumaGrid[y * grid + x] = luma
-                        chromaGrid[y * grid + x] = (r - b) * 0.5f
-                        lumaSum += luma
+            val aligned = if (leftEye != null && rightEye != null) {
+                val dx = rightEye.x - leftEye.x
+                val dy = rightEye.y - leftEye.y
+                val angleDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                if (kotlin.math.abs(angleDeg) in 2f..40f) {
+                    val m = Matrix().apply { postRotate(-angleDeg, raw.width / 2f, raw.height / 2f) }
+                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
+                        if (it !== raw) raw.recycle()
                     }
+                } else {
+                    raw
                 }
-            } finally {
-                if (tiny !== faceCrop) tiny.recycle()
+            } else {
+                raw
             }
 
-            val mean = lumaSum / lumaGrid.size
-            val vec = FloatArray(grid * grid * 3)
-            var normSq = 0.0
-            for (y in 0 until grid) {
-                for (x in 0 until grid) {
-                    val idx = y * grid + x
-                    val lCentered = lumaGrid[idx] - mean
-                    val right = lumaGrid[y * grid + (x + 1).coerceAtMost(grid - 1)]
-                    val down = lumaGrid[(y + 1).coerceAtMost(grid - 1) * grid + x]
-                    val edge = abs(lumaGrid[idx] - right) + abs(lumaGrid[idx] - down)
-
-                    val base = idx * 3
-                    vec[base] = lCentered
-                    vec[base + 1] = chromaGrid[idx]
-                    vec[base + 2] = edge
-                    normSq += lCentered * lCentered + chromaGrid[idx] * chromaGrid[idx] + edge * edge
-                }
-            }
-            val norm = sqrt(normSq).toFloat().coerceAtLeast(1e-5f)
-            for (i in vec.indices) vec[i] /= norm
-            return vec
+            val scaled = Bitmap.createScaledBitmap(aligned, MobileFaceNetEngine.INPUT_DIM, MobileFaceNetEngine.INPUT_DIM, true)
+            if (scaled !== aligned && !aligned.isRecycled) aligned.recycle()
+            return scaled
         }
     }
 }

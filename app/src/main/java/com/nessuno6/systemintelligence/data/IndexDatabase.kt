@@ -169,6 +169,14 @@ class IndexDatabase private constructor(context: Context) :
                 db.execSQL("ALTER TABLE indexed_items ADD COLUMN short_description TEXT NOT NULL DEFAULT ''")
             }
         }
+        if (oldVersion < 7) {
+            // Upgrade face clustering to MobileFaceNet 192-dim: clear old non-FaceNet clusters so they rebuild cleanly
+            runCatching {
+                db.execSQL("DELETE FROM photo_faces")
+                db.execSQL("DELETE FROM people")
+                db.execSQL("DELETE FROM face_scanned_photos")
+            }
+        }
     }
 
     fun getModifiedMap(type: IndexedType): Map<String, Long> {
@@ -280,6 +288,24 @@ class IndexDatabase private constructor(context: Context) :
     fun updatePersonAvatarPath(personId: Long, avatarPath: String) {
         val cv = ContentValues().apply { put("avatar_path", avatarPath) }
         writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
+    }
+
+    fun updatePersonDescriptor(personId: Long, descriptor: FloatArray) {
+        val cv = ContentValues().apply { put("descriptor", floatArrayToBytes(descriptor)) }
+        writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
+    }
+
+    fun resetFacesForReclustering() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("photo_faces", null, null)
+            db.delete("people", null, null)
+            db.delete("face_scanned_photos", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun updateEmbedding(itemId: String, vector: FloatArray, dim: Int, modelSignature: String) {
@@ -892,7 +918,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
 
         @Volatile
         private var instance: IndexDatabase? = null

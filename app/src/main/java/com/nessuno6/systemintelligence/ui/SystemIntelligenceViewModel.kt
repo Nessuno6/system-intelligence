@@ -348,6 +348,17 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun resetAndReclusterFaces() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.resetFacesForReclustering()
+            java.io.File(ctx.filesDir, "faces").listFiles()?.forEach {
+                if (it.name != ".nomedia") it.delete()
+            }
+            refreshAll()
+            NighttimeScheduler.triggerManualIndexNow(ctx)
+        }
+    }
+
     fun checkForUpdates() {
         viewModelScope.launch {
             _state.update { it.copy(isCheckingUpdate = true, updateCheckMessage = "Checking GitHub Releases...") }

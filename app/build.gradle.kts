@@ -12,8 +12,8 @@ android {
         applicationId = "com.nessuno6.systemintelligence"
         minSdk = 26
         targetSdk = 37
-        versionCode = 9
-        versionName = "1.7.0"
+        versionCode = 10
+        versionName = "1.8.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Nessuno6\"")
         buildConfigField("String", "GITHUB_REPO", "\"system-intelligence\"")
@@ -76,9 +76,11 @@ dependencies {
     // On-device NPU semantic embeddings & Gemini Nano file descriptions via AICore
     implementation(libs.mlkit.genai.embedding)
     implementation(libs.mlkit.genai.prompt)
-    // On-device OCR and face detection for photos & screenshots
+    // On-device OCR, face detection & LiteRT MobileFaceNet face recognition
     implementation(libs.mlkit.text.recognition)
     implementation(libs.mlkit.face.detection)
+    implementation(libs.litert)
+    implementation(libs.litert.gpu)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

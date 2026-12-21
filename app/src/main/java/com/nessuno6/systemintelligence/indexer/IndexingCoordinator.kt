@@ -6,6 +6,7 @@ import android.net.Uri
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.npu.MobileFaceNetEngine
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import kotlinx.coroutines.CancellationException
@@ -129,20 +130,19 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
-            // Backfill high-accuracy face detection + self-heal any 0-byte face avatars
+            // Dedicated MobileFaceNet (LiteRT) face recognition backfill + avatar self-healing
             if (prefs.indexPhotosVideos && prefs.enableFaceDetection && shouldContinue()) {
-                val pendingFaces = db.getPhotosNeedingFaceScan(limit = 150)
-                val npuForFaces = if (prefs.enableNpuEmbeddings && pendingFaces.isNotEmpty()) {
-                    NpuEmbeddingEngine(appCtx).also { it.acquireReady() }
-                } else {
-                    null
-                }
-                try {
-                    FaceIndexer(appCtx, db, npuForFaces).use { faceIndexer ->
-                        // Self-heal any previously saved 0-byte face avatars
+                val pendingFaces = db.getPhotosNeedingFaceScan(limit = 250)
+                MobileFaceNetEngine(appCtx).use { faceNet ->
+                    faceNet.ensureReady()
+                    FaceIndexer(appCtx, db, faceNet).use { faceIndexer ->
                         faceIndexer.repairEmptyAvatars()
                         if (pendingFaces.isNotEmpty()) {
-                            updateProgress("High-accuracy face scan (${pendingFaces.size} photos)...", totalScanned, totalEmbedded)
+                            updateProgress(
+                                "${faceNet.backendLabel}: scanning ${pendingFaces.size} photos...",
+                                totalScanned,
+                                totalEmbedded,
+                            )
                             for ((idx, pair) in pendingFaces.withIndex()) {
                                 if (!shouldContinue()) break
                                 val (itemId, uriStr) = pair
@@ -165,7 +165,7 @@ object IndexingCoordinator {
                                 db.markPhotoFaceScanned(itemId)
                                 if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
                                     updateProgress(
-                                        "Face scan ${idx + 1}/${pendingFaces.size} photos...",
+                                        "${faceNet.backendLabel}: ${idx + 1}/${pendingFaces.size} photos",
                                         totalScanned,
                                         totalEmbedded,
                                     )
@@ -173,8 +173,6 @@ object IndexingCoordinator {
                             }
                         }
                     }
-                } finally {
-                    npuForFaces?.close()
                 }
             }
 

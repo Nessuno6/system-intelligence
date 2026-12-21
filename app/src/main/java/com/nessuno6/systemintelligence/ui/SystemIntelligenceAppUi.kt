@@ -840,7 +840,11 @@ private fun SettingsTab(
                 ToggleRow("On-device Photo OCR", "Extract text from screenshots & documents", state.enablePhotoOcr) {
                     viewModel.setSourceEnabled("ocr", it)
                 }
-                ToggleRow("On-device Face Detection", "Detect & cluster faces in Gallery photos for People search", state.enableFaceDetection) {
+                ToggleRow(
+                    title = "MobileFaceNet Face Recognition",
+                    summary = "Eye-aligned 192-dim LiteRT face identity clustering",
+                    checked = state.enableFaceDetection,
+                ) {
                     viewModel.setSourceEnabled("faces", it)
                 }
                 ToggleRow("Files & Documents", "PDF, Markdown, text, code & Office XML", state.indexFilesDocs) {
@@ -860,8 +864,12 @@ private fun SettingsTab(
                 ) {
                     viewModel.setSourceEnabled("npu", it)
                 }
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    OneUiTextButton("Rebuild NPU Vector Index") { viewModel.clearVectorsAndReindex() }
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OneUiTextButton("Rebuild NPU Vectors") { viewModel.clearVectorsAndReindex() }
+                    OneUiTextButton("Re-cluster Faces") { viewModel.resetAndReclusterFaces() }
                 }
             }
         }

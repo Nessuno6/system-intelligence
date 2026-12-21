@@ -15,6 +15,7 @@ haze = "1.7.3"
 junit = "4.13.2"
 kotlin = "2.3.20"
 kotlinxSerializationJson = "1.8.0"
+litert = "2.3.0"
 mlkitFaceDetection = "16.1.7"
 mlkitGenAiEmbedding = "1.0.0-alpha2"
 mlkitGenAiPrompt = "1.0.0-beta4"
@@ -39,6 +40,8 @@ androidx-work-runtime-ktx = { module = "androidx.work:work-runtime-ktx", version
 haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
 kotlinx-coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+litert = { module = "com.google.ai.edge.litert:litert", version.ref = "litert" }
+litert-gpu = { module = "com.google.ai.edge.litert:litert-gpu", version.ref = "litert" }
 mlkit-face-detection = { module = "com.google.mlkit:face-detection", version.ref = "mlkitFaceDetection" }
 mlkit-genai-embedding = { module = "com.google.mlkit:genai-embedding", version.ref = "mlkitGenAiEmbedding" }
 mlkit-genai-prompt = { module = "com.google.mlkit:genai-prompt", version.ref = "mlkitGenAiPrompt" }
