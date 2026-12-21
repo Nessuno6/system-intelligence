@@ -1,0 +1,214 @@
+package com.nessuno6.systemintelligence.provider
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.UriMatcher
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import com.nessuno6.systemintelligence.data.IndexDatabase
+import com.nessuno6.systemintelligence.data.IndexPreferences
+import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.data.SearchHit
+import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import kotlinx.coroutines.runBlocking
+
+/**
+ * Exported ContentProvider exposing System Intelligence's unified on-device index
+ * to authorized client apps holding `com.nessuno6.systemintelligence.permission.ACCESS_INDEXED_FILES`.
+ *
+ * Supported URIs:
+ * - content://com.nessuno6.systemintelligence.provider/items?type=PHOTO&limit=50
+ * - content://com.nessuno6.systemintelligence.provider/search?q=passport&type=FILE&semantic=true&limit=30
+ * - content://com.nessuno6.systemintelligence.provider/photos?limit=100
+ * - content://com.nessuno6.systemintelligence.provider/stats
+ */
+class IndexedFilesProvider : ContentProvider() {
+
+    private val matcher = UriMatcher(UriMatcher.NO_MATCH).apply {
+        addURI(AUTHORITY, "items", CODE_ITEMS)
+        addURI(AUTHORITY, "search", CODE_SEARCH)
+        addURI(AUTHORITY, "photos", CODE_PHOTOS)
+        addURI(AUTHORITY, "stats", CODE_STATS)
+    }
+
+    override fun onCreate(): Boolean = true
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
+    ): Cursor? {
+        val ctx = context ?: return null
+        val db = IndexDatabase.getInstance(ctx)
+        val prefs = IndexPreferences(ctx)
+
+        val caller = callingPackage
+        if (!caller.isNullOrBlank() && caller != ctx.packageName) {
+            if (!db.isClientAllowed(caller)) {
+                throw SecurityException("Access to System Intelligence indexed files was revoked for $caller")
+            }
+            db.recordClientQuery(caller)
+        }
+
+        val limit = uri.getQueryParameter("limit")?.toIntOrNull()?.coerceIn(1, 500) ?: 50
+        val typeFilter = IndexedType.fromKey(uri.getQueryParameter("type"))
+
+        return when (matcher.match(uri)) {
+            CODE_STATS -> {
+                val stats = db.getStats(prefs)
+                MatrixCursor(STATS_COLUMNS).apply {
+                    addRow(
+                        arrayOf<Any?>(
+                            stats.totalItems,
+                            stats.embeddedItems,
+                            stats.lastRunTimestampMs,
+                            stats.lastRunSummary,
+                            stats.activeModelSignature,
+                            stats.activeEmbeddingDim,
+                        ),
+                    )
+                }
+            }
+
+            CODE_PHOTOS -> {
+                val items = db.queryRecent(IndexedType.PHOTO, limit)
+                buildItemCursor(items.map { SearchHit(it, 1.0, "recent") })
+            }
+
+            CODE_ITEMS -> {
+                val q = uri.getQueryParameter("q").orEmpty().trim()
+                if (q.isNotEmpty()) {
+                    querySearch(ctx, db, prefs, q, typeFilter, uri.getQueryParameter("semantic") != "false", limit)
+                } else {
+                    val items = db.queryRecent(typeFilter, limit)
+                    buildItemCursor(items.map { SearchHit(it, 1.0, "recent") })
+                }
+            }
+
+            CODE_SEARCH -> {
+                val q = uri.getQueryParameter("q").orEmpty().trim()
+                val useSemantic = uri.getQueryParameter("semantic") != "false"
+                querySearch(ctx, db, prefs, q, typeFilter, useSemantic, limit)
+            }
+
+            else -> null
+        }
+    }
+
+    private fun querySearch(
+        ctx: android.content.Context,
+        db: IndexDatabase,
+        prefs: IndexPreferences,
+        q: String,
+        typeFilter: IndexedType?,
+        useSemantic: Boolean,
+        limit: Int,
+    ): Cursor {
+        var queryVec: FloatArray? = null
+        var sig = prefs.activeModelSignature
+        var dim = prefs.activeEmbeddingDim
+
+        if (useSemantic && q.length >= 2 && sig.isNotEmpty() && dim > 0) {
+            runCatching {
+                runBlocking {
+                    NpuEmbeddingEngine(ctx).use { engine ->
+                        if (engine.acquireReady()?.available == true) {
+                            engine.embedQuery(q)?.let { (vec, modelSig) ->
+                                queryVec = vec
+                                sig = modelSig
+                                dim = vec.size
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val hits = db.hybridSearch(
+            query = q,
+            typeFilter = typeFilter,
+            queryEmbedding = queryVec,
+            modelSignature = sig,
+            embeddingDim = dim,
+            limit = limit,
+        )
+        return buildItemCursor(hits)
+    }
+
+    private fun buildItemCursor(hits: List<SearchHit>): MatrixCursor {
+        return MatrixCursor(ITEM_COLUMNS).apply {
+            for (hit in hits) {
+                val item = hit.item
+                addRow(
+                    arrayOf<Any?>(
+                        item.id,
+                        item.type.key,
+                        item.title,
+                        item.subtitle,
+                        item.bodyText,
+                        item.tags,
+                        item.uri,
+                        item.mimeType,
+                        item.path,
+                        item.sizeBytes,
+                        item.timestampMs,
+                        item.lat,
+                        item.lng,
+                        hit.score,
+                        hit.matchSource,
+                    ),
+                )
+            }
+        }
+    }
+
+    override fun getType(uri: Uri): String = when (matcher.match(uri)) {
+        CODE_STATS -> "vnd.android.cursor.item/vnd.$AUTHORITY.stats"
+        else -> "vnd.android.cursor.dir/vnd.$AUTHORITY.items"
+    }
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+    companion object {
+        const val AUTHORITY = "com.nessuno6.systemintelligence.provider"
+        const val PERMISSION_ACCESS_INDEXED_FILES =
+            "com.nessuno6.systemintelligence.permission.ACCESS_INDEXED_FILES"
+
+        private const val CODE_ITEMS = 1
+        private const val CODE_SEARCH = 2
+        private const val CODE_PHOTOS = 3
+        private const val CODE_STATS = 4
+
+        val ITEM_COLUMNS = arrayOf(
+            "id",
+            "type",
+            "title",
+            "subtitle",
+            "body_text",
+            "tags",
+            "uri",
+            "mime_type",
+            "path",
+            "size_bytes",
+            "timestamp_ms",
+            "lat",
+            "lng",
+            "score",
+            "match_source",
+        )
+
+        val STATS_COLUMNS = arrayOf(
+            "total_items",
+            "embedded_items",
+            "last_run_ms",
+            "last_run_summary",
+            "model_signature",
+            "embedding_dim",
+        )
+    }
+}

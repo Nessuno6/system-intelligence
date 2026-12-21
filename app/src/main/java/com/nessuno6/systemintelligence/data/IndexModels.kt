@@ -1,0 +1,125 @@
+package com.nessuno6.systemintelligence.data
+
+import android.content.Context
+import android.content.SharedPreferences
+
+enum class IndexedType(val key: String, val label: String) {
+    PHOTO("PHOTO", "Photos"),
+    VIDEO("VIDEO", "Videos"),
+    FILE("FILE", "Files & Docs"),
+    APP("APP", "Apps"),
+    CONTACT("CONTACT", "Contacts"),
+    NOTIFICATION("NOTIFICATION", "Notifications"),
+    CALENDAR("CALENDAR", "Calendar"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): IndexedType? = entries.firstOrNull { it.key.equals(raw, ignoreCase = true) }
+    }
+}
+
+data class IndexedItem(
+    val id: String,
+    val type: IndexedType,
+    val title: String,
+    val subtitle: String = "",
+    val bodyText: String = "",
+    val tags: String = "",
+    val uri: String = "",
+    val mimeType: String = "",
+    val path: String = "",
+    val sizeBytes: Long = 0L,
+    val timestampMs: Long = 0L,
+    val modifiedMs: Long = 0L,
+    val indexedAtMs: Long = System.currentTimeMillis(),
+    val lat: Double? = null,
+    val lng: Double? = null,
+    val embedding: FloatArray? = null,
+    val embeddingDim: Int = 0,
+    val modelSignature: String = "",
+)
+
+data class SearchHit(
+    val item: IndexedItem,
+    val score: Double,
+    val matchSource: String, // "hybrid", "semantic", "keyword"
+)
+
+data class IndexStats(
+    val totalItems: Int = 0,
+    val embeddedItems: Int = 0,
+    val countsByType: Map<IndexedType, Int> = emptyMap(),
+    val lastRunTimestampMs: Long = 0L,
+    val lastRunSummary: String = "Never indexed",
+    val activeModelSignature: String = "",
+    val activeEmbeddingDim: Int = 0,
+)
+
+data class ClientAppRecord(
+    val packageName: String,
+    val appLabel: String,
+    val allowed: Boolean,
+    val hasSystemPermission: Boolean,
+    val queryCount: Int,
+    val lastQueryMs: Long,
+)
+
+data class IndexRunRecord(
+    val id: Long,
+    val startedAtMs: Long,
+    val finishedAtMs: Long,
+    val trigger: String,
+    val itemsScanned: Int,
+    val embeddingsGenerated: Int,
+    val accelerator: String,
+    val status: String,
+)
+
+class IndexPreferences(context: Context) {
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences("system_intelligence_prefs", Context.MODE_PRIVATE)
+
+    var nightStartHour: Int
+        get() = prefs.getInt("night_start_hour", 22)
+        set(value) = prefs.edit().putInt("night_start_hour", value.coerceIn(0, 23)).apply()
+
+    var nightEndHour: Int
+        get() = prefs.getInt("night_end_hour", 7)
+        set(value) = prefs.edit().putInt("night_end_hour", value.coerceIn(0, 23)).apply()
+
+    var indexPhotosVideos: Boolean
+        get() = prefs.getBoolean("src_photos", true)
+        set(value) = prefs.edit().putBoolean("src_photos", value).apply()
+
+    var indexFilesDocs: Boolean
+        get() = prefs.getBoolean("src_files", true)
+        set(value) = prefs.edit().putBoolean("src_files", value).apply()
+
+    var indexAppsContacts: Boolean
+        get() = prefs.getBoolean("src_apps_contacts", true)
+        set(value) = prefs.edit().putBoolean("src_apps_contacts", value).apply()
+
+    var indexNotificationsCalendar: Boolean
+        get() = prefs.getBoolean("src_notif_calendar", true)
+        set(value) = prefs.edit().putBoolean("src_notif_calendar", value).apply()
+
+    var enableNpuEmbeddings: Boolean
+        get() = prefs.getBoolean("enable_npu_embeddings", true)
+        set(value) = prefs.edit().putBoolean("enable_npu_embeddings", value).apply()
+
+    var enablePhotoOcr: Boolean
+        get() = prefs.getBoolean("enable_photo_ocr", true)
+        set(value) = prefs.edit().putBoolean("enable_photo_ocr", value).apply()
+
+    var activeModelSignature: String
+        get() = prefs.getString("active_model_signature", "").orEmpty()
+        set(value) = prefs.edit().putString("active_model_signature", value).apply()
+
+    var activeEmbeddingDim: Int
+        get() = prefs.getInt("active_embedding_dim", 0)
+        set(value) = prefs.edit().putInt("active_embedding_dim", value).apply()
+
+    var lastUpdateCheckMs: Long
+        get() = prefs.getLong("last_update_check_ms", 0L)
+        set(value) = prefs.edit().putLong("last_update_check_ms", value).apply()
+}

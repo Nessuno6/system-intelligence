@@ -1,0 +1,78 @@
+package com.nessuno6.systemintelligence
+
+import com.nessuno6.systemintelligence.data.IndexDatabase
+import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.updater.GitHubUpdater
+import com.nessuno6.systemintelligence.worker.NighttimeScheduler
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Calendar
+
+class SystemIntelligenceUnitTest {
+
+    @Test
+    fun nightWindowWrapsAcrossMidnight() {
+        assertTrue(NighttimeScheduler.isWithinNightWindow(22, 7, 22))
+        assertTrue(NighttimeScheduler.isWithinNightWindow(22, 7, 23))
+        assertTrue(NighttimeScheduler.isWithinNightWindow(22, 7, 0))
+        assertTrue(NighttimeScheduler.isWithinNightWindow(22, 7, 6))
+        assertFalse(NighttimeScheduler.isWithinNightWindow(22, 7, 7))
+        assertFalse(NighttimeScheduler.isWithinNightWindow(22, 7, 14))
+        assertFalse(NighttimeScheduler.isWithinNightWindow(22, 7, 21))
+    }
+
+    @Test
+    fun delayUntilNextNightWindowIsZeroDuringNightAndPositiveDuringDay() {
+        val midnight = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 1)
+            set(Calendar.MINUTE, 30)
+        }
+        assertEquals(0L, NighttimeScheduler.computeDelayUntilNextNightWindowMs(22, 7, midnight))
+
+        val noon = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val expected10HoursMs = 10L * 3600L * 1000L
+        assertEquals(expected10HoursMs, NighttimeScheduler.computeDelayUntilNextNightWindowMs(22, 7, noon))
+    }
+
+    @Test
+    fun floatVectorRoundTripAndCosineSimilarity() {
+        val v1 = floatArrayOf(0.6f, 0.8f, 0.0f)
+        val bytes = IndexDatabase.floatArrayToBytes(v1)
+        val decoded = IndexDatabase.bytesToFloatArray(bytes)
+        assertArrayEquals(v1, decoded, 1e-6f)
+
+        val simSelf = IndexDatabase.cosineSimilarity(v1, decoded)
+        assertEquals(1.0, simSelf, 1e-6)
+
+        val ortho = floatArrayOf(0.0f, 0.0f, 1.0f)
+        assertEquals(0.0, IndexDatabase.cosineSimilarity(v1, ortho), 1e-6)
+    }
+
+    @Test
+    fun ftsQuerySanitizesSpecialCharacters() {
+        assertEquals("passport* 2026* pdf*", IndexDatabase.buildFtsQuery("passport-2026.pdf!"))
+    }
+
+    @Test
+    fun surrogateSafeTruncationDoesNotSplitEmoji() {
+        val text = "Hello \uD83D\uDE80 world"
+        val truncated = NpuEmbeddingEngine.truncateSurrogateSafe(text, 7)
+        assertEquals("Hello", truncated)
+    }
+
+    @Test
+    fun githubVersionComparison() {
+        assertTrue(GitHubUpdater.isNewerVersion("v1.0.1", "1.0.0"))
+        assertTrue(GitHubUpdater.isNewerVersion("1.2.0", "1.1.9"))
+        assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
+        assertFalse(GitHubUpdater.isNewerVersion("0.9.9", "1.0.0"))
+    }
+}

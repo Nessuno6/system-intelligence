@@ -1,0 +1,52 @@
+package com.nessuno6.systemintelligence.worker
+
+import android.content.Context
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import com.nessuno6.systemintelligence.data.IndexPreferences
+import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
+import kotlinx.coroutines.isActive
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Executes full on-device indexing strictly when the device is charging AND inside
+ * the configured nighttime window (unless explicitly triggered via manual override).
+ */
+class NighttimeIndexWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val prefs = IndexPreferences(applicationContext)
+        val isManual = inputData.getBoolean(NighttimeScheduler.KEY_MANUAL_OVERRIDE, false)
+
+        if (!isManual) {
+            val charging = NighttimeScheduler.isCharging(applicationContext)
+            val night = NighttimeScheduler.isCurrentlyNightWindow(prefs)
+            if (!charging || !night) {
+                NighttimeScheduler.scheduleNighttimeIndexing(applicationContext)
+                return Result.success()
+            }
+        }
+
+        val currentCoroutine = coroutineContext
+        val trigger = if (isManual) "Manual override" else "Nighttime charging (NPU)"
+
+        IndexingCoordinator.runFullIndex(
+            context = applicationContext,
+            trigger = trigger,
+            shouldContinue = {
+                if (!currentCoroutine.isActive || isStopped) return@runFullIndex false
+                if (isManual) return@runFullIndex true
+                NighttimeScheduler.isCharging(applicationContext) &&
+                    NighttimeScheduler.isCurrentlyNightWindow(prefs)
+            },
+        )
+
+        if (!isManual) {
+            NighttimeScheduler.scheduleNighttimeIndexing(applicationContext)
+        }
+        return Result.success()
+    }
+}

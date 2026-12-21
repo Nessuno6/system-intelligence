@@ -1,0 +1,393 @@
+package com.nessuno6.systemintelligence.ui
+
+import android.Manifest
+import android.app.Application
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.nessuno6.systemintelligence.data.ClientAppRecord
+import com.nessuno6.systemintelligence.data.IndexDatabase
+import com.nessuno6.systemintelligence.data.IndexPreferences
+import com.nessuno6.systemintelligence.data.IndexRunRecord
+import com.nessuno6.systemintelligence.data.IndexStats
+import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.data.SearchHit
+import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
+import com.nessuno6.systemintelligence.indexer.IndexingProgress
+import com.nessuno6.systemintelligence.npu.EmbeddingStatus
+import com.nessuno6.systemintelligence.npu.NpuAccelerator
+import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.npu.NpuInfo
+import com.nessuno6.systemintelligence.provider.IndexedFilesProvider
+import com.nessuno6.systemintelligence.updater.GitHubUpdater
+import com.nessuno6.systemintelligence.updater.UpdateInfo
+import com.nessuno6.systemintelligence.worker.NighttimeScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class PermissionSnapshot(
+    val mediaImages: Boolean = false,
+    val mediaLocation: Boolean = false,
+    val allFiles: Boolean = false,
+    val contacts: Boolean = false,
+    val calendar: Boolean = false,
+    val notificationListener: Boolean = false,
+)
+
+data class MainUiState(
+    val stats: IndexStats = IndexStats(),
+    val npuInfo: NpuInfo = NpuAccelerator.detect(),
+    val embeddingStatus: EmbeddingStatus = EmbeddingStatus(false, "Checking AICore NPU..."),
+    val progress: IndexingProgress = IndexingProgress(),
+    val isCharging: Boolean = false,
+    val isNightWindow: Boolean = false,
+    val nightStartHour: Int = 22,
+    val nightEndHour: Int = 7,
+    val indexPhotosVideos: Boolean = true,
+    val indexFilesDocs: Boolean = true,
+    val indexAppsContacts: Boolean = true,
+    val indexNotificationsCalendar: Boolean = true,
+    val enableNpuEmbeddings: Boolean = true,
+    val enablePhotoOcr: Boolean = true,
+    val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val searchQuery: String = "",
+    val searchTypeFilter: IndexedType? = null,
+    val searchResults: List<SearchHit> = emptyList(),
+    val isSearching: Boolean = false,
+    val clientApps: List<ClientAppRecord> = emptyList(),
+    val recentRuns: List<IndexRunRecord> = emptyList(),
+    val updateInfo: UpdateInfo? = null,
+    val updateCheckMessage: String = "",
+    val isCheckingUpdate: Boolean = false,
+    val downloadProgress: Float? = null,
+)
+
+class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val ctx = app.applicationContext
+    private val db = IndexDatabase.getInstance(ctx)
+    private val prefs = IndexPreferences(ctx)
+    private val queryEngine = NpuEmbeddingEngine(ctx)
+
+    private val _state = MutableStateFlow(MainUiState())
+    val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    private var searchJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            IndexingCoordinator.progress.collect { prog ->
+                _state.update { it.copy(progress = prog) }
+                if (!prog.isRunning) {
+                    refreshAll()
+                }
+            }
+        }
+        refreshAll()
+        probeNpuStatus()
+    }
+
+    fun refreshAll() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val stats = db.getStats(prefs)
+            val runs = db.getRecentRuns(8)
+            val clients = loadClientApps()
+            val perms = readPermissions()
+            val charging = NighttimeScheduler.isCharging(ctx)
+            val night = NighttimeScheduler.isCurrentlyNightWindow(prefs)
+
+            _state.update {
+                it.copy(
+                    stats = stats,
+                    recentRuns = runs,
+                    clientApps = clients,
+                    permissions = perms,
+                    isCharging = charging,
+                    isNightWindow = night,
+                    nightStartHour = prefs.nightStartHour,
+                    nightEndHour = prefs.nightEndHour,
+                    indexPhotosVideos = prefs.indexPhotosVideos,
+                    indexFilesDocs = prefs.indexFilesDocs,
+                    indexAppsContacts = prefs.indexAppsContacts,
+                    indexNotificationsCalendar = prefs.indexNotificationsCalendar,
+                    enableNpuEmbeddings = prefs.enableNpuEmbeddings,
+                    enablePhotoOcr = prefs.enablePhotoOcr,
+                )
+            }
+            if (_state.value.searchQuery.isBlank()) {
+                val recent = db.hybridSearch("", _state.value.searchTypeFilter, limit = 30)
+                _state.update { it.copy(searchResults = recent) }
+            }
+        }
+    }
+
+    private fun probeNpuStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val status = queryEngine.probeStatus()
+            _state.update { it.copy(embeddingStatus = status) }
+        }
+    }
+
+    fun triggerManualIndex() {
+        NighttimeScheduler.triggerManualIndexNow(ctx)
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+        runSearchDebounced()
+    }
+
+    fun onSearchTypeSelected(type: IndexedType?) {
+        _state.update { it.copy(searchTypeFilter = type) }
+        runSearchDebounced()
+    }
+
+    private fun runSearchDebounced() {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(180)
+            val q = _state.value.searchQuery.trim()
+            val filter = _state.value.searchTypeFilter
+            _state.update { it.copy(isSearching = true) }
+
+            var queryVec: FloatArray? = null
+            var sig = prefs.activeModelSignature
+            var dim = prefs.activeEmbeddingDim
+
+            if (q.length >= 2 && prefs.enableNpuEmbeddings && sig.isNotEmpty() && dim > 0) {
+                runCatching {
+                    val ready = queryEngine.acquireReady()
+                    if (ready?.available == true) {
+                        queryEngine.embedQuery(q)?.let { (vec, s) ->
+                            queryVec = vec
+                            sig = s
+                            dim = vec.size
+                        }
+                    }
+                }
+            }
+
+            val hits = db.hybridSearch(
+                query = q,
+                typeFilter = filter,
+                queryEmbedding = queryVec,
+                modelSignature = sig,
+                embeddingDim = dim,
+                limit = 40,
+            )
+            _state.update { it.copy(searchResults = hits, isSearching = false) }
+        }
+    }
+
+    fun setClientAllowed(packageName: String, allowed: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setClientAllowed(packageName, allowed)
+            _state.update { it.copy(clientApps = loadClientApps()) }
+        }
+    }
+
+    fun updateNightWindow(startHour: Int, endHour: Int) {
+        prefs.nightStartHour = startHour
+        prefs.nightEndHour = endHour
+        NighttimeScheduler.scheduleNighttimeIndexing(ctx)
+        refreshAll()
+    }
+
+    fun setSourceEnabled(source: String, enabled: Boolean) {
+        when (source) {
+            "photos" -> prefs.indexPhotosVideos = enabled
+            "files" -> prefs.indexFilesDocs = enabled
+            "apps" -> prefs.indexAppsContacts = enabled
+            "notif" -> prefs.indexNotificationsCalendar = enabled
+            "npu" -> prefs.enableNpuEmbeddings = enabled
+            "ocr" -> prefs.enablePhotoOcr = enabled
+        }
+        refreshAll()
+    }
+
+    fun clearVectorsAndReindex() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearAllEmbeddings()
+            prefs.activeModelSignature = ""
+            prefs.activeEmbeddingDim = 0
+            refreshAll()
+            NighttimeScheduler.triggerManualIndexNow(ctx)
+        }
+    }
+
+    fun checkForUpdates() {
+        viewModelScope.launch {
+            _state.update { it.copy(isCheckingUpdate = true, updateCheckMessage = "Checking GitHub Releases...") }
+            val result = GitHubUpdater.checkForUpdate(ctx)
+            result.onSuccess { info ->
+                _state.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateInfo = info,
+                        updateCheckMessage = if (info.hasUpdate) {
+                            "Version ${info.latestVersion} is available!"
+                        } else {
+                            "Up to date (v${info.currentVersion})"
+                        },
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateCheckMessage = "Update check failed: ${err.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val url = _state.value.updateInfo?.apkDownloadUrl ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(downloadProgress = 0f, updateCheckMessage = "Downloading APK...") }
+            val result = GitHubUpdater.downloadAndInstallApk(ctx, url) { p ->
+                _state.update { it.copy(downloadProgress = p) }
+            }
+            result.onSuccess {
+                _state.update { it.copy(downloadProgress = null, updateCheckMessage = "Installer opened") }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        downloadProgress = null,
+                        updateCheckMessage = "Download failed: ${err.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun openIndexedItem(hit: SearchHit) {
+        val item = hit.item
+        runCatching {
+            val intent = when (item.type) {
+                IndexedType.APP -> ctx.packageManager.getLaunchIntentForPackage(item.path)
+                IndexedType.NOTIFICATION -> ctx.packageManager.getLaunchIntentForPackage(item.path)
+                else -> Intent(Intent.ACTION_VIEW).apply {
+                    val uri = Uri.parse(item.uri)
+                    if (item.mimeType.isNotBlank() && item.mimeType != "*/*") {
+                        setDataAndType(uri, item.mimeType)
+                    } else {
+                        data = uri
+                    }
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent != null) ctx.startActivity(intent)
+        }
+    }
+
+    fun openAllFilesPermissionSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${ctx.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(intent)
+            }
+        }
+    }
+
+    fun openNotificationListenerSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+        }
+    }
+
+    private fun readPermissions(): PermissionSnapshot {
+        val img = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+        val mediaLoc = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val allFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager() else img
+        val contacts = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        val calendar = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        val notif = NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
+        return PermissionSnapshot(img, mediaLoc, allFiles, contacts, calendar, notif)
+    }
+
+    private fun loadClientApps(): List<ClientAppRecord> {
+        val pm = ctx.packageManager
+        val recorded = db.getRecordedClients()
+        val found = LinkedHashMap<String, ClientAppRecord>()
+
+        // 1. Discover any installed app that declares <uses-permission android:name="...ACCESS_INDEXED_FILES" />
+        val pkgs = runCatching {
+            pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+        }.getOrDefault(emptyList())
+
+        for (pi in pkgs) {
+            if (pi.packageName == ctx.packageName) continue
+            val req = pi.requestedPermissions ?: continue
+            if (IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES in req) {
+                val label = pi.applicationInfo?.let { pm.getApplicationLabel(it).toString() } ?: pi.packageName
+                val sysGranted = pm.checkPermission(
+                    IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES,
+                    pi.packageName,
+                ) == PackageManager.PERMISSION_GRANTED
+                val rec = recorded[pi.packageName]
+                found[pi.packageName] = ClientAppRecord(
+                    packageName = pi.packageName,
+                    appLabel = label,
+                    allowed = rec?.first ?: true,
+                    hasSystemPermission = sysGranted,
+                    queryCount = rec?.second ?: 0,
+                    lastQueryMs = rec?.third ?: 0L,
+                )
+            }
+        }
+
+        // 2. Include any package that previously queried the provider
+        for ((pkg, rec) in recorded) {
+            if (pkg in found) continue
+            val label = runCatching {
+                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            }.getOrDefault(pkg)
+            val sysGranted = pm.checkPermission(
+                IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES,
+                pkg,
+            ) == PackageManager.PERMISSION_GRANTED
+            found[pkg] = ClientAppRecord(
+                packageName = pkg,
+                appLabel = label,
+                allowed = rec.first,
+                hasSystemPermission = sysGranted,
+                queryCount = rec.second,
+                lastQueryMs = rec.third,
+            )
+        }
+
+        return found.values.sortedByDescending { it.queryCount }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        queryEngine.close()
+    }
+}

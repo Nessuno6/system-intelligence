@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">System Intelligence</string>
+    <string name="perm_access_indexed_files_label">Access indexed files</string>
+    <string name="perm_access_indexed_files_desc">Allows this app to search and read your unified on-device index of photos, files, documents, apps, contacts, notifications, and calendar events built by System Intelligence.</string>
+    <string name="notif_listener_label">System Intelligence Notification Indexer</string>
+</resources>

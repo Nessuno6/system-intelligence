@@ -1,0 +1,122 @@
+package com.nessuno6.systemintelligence.worker
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import androidx.work.Constraints
+import androidx.work.Data
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import com.nessuno6.systemintelligence.data.IndexPreferences
+import java.util.Calendar
+import java.util.concurrent.TimeUnit
+
+object NighttimeScheduler {
+    const val PERIODIC_WORK_NAME = "system_intelligence_nighttime_periodic"
+    const val NEXT_NIGHT_WORK_NAME = "system_intelligence_nighttime_next"
+    const val MANUAL_WORK_NAME = "system_intelligence_manual_override"
+    const val KEY_MANUAL_OVERRIDE = "manual_override"
+
+    fun isCharging(context: Context): Boolean {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        if (bm != null && bm.isCharging) return true
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        return status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    /**
+     * Pure logic check for whether [hourOfDay] (0..23) falls inside [startHour]..[endHour],
+     * supporting overnight ranges that wrap past midnight (e.g. 22 -> 7).
+     */
+    fun isWithinNightWindow(startHour: Int, endHour: Int, hourOfDay: Int): Boolean {
+        if (startHour == endHour) return true
+        return if (startHour > endHour) {
+            hourOfDay >= startHour || hourOfDay < endHour
+        } else {
+            hourOfDay in startHour until endHour
+        }
+    }
+
+    fun isCurrentlyNightWindow(prefs: IndexPreferences, now: Calendar = Calendar.getInstance()): Boolean {
+        val hour = now.get(Calendar.HOUR_OF_DAY)
+        return isWithinNightWindow(prefs.nightStartHour, prefs.nightEndHour, hour)
+    }
+
+    fun computeDelayUntilNextNightWindowMs(
+        startHour: Int,
+        endHour: Int,
+        now: Calendar = Calendar.getInstance(),
+    ): Long {
+        if (isWithinNightWindow(startHour, endHour, now.get(Calendar.HOUR_OF_DAY))) {
+            return 0L
+        }
+        val target = (now.clone() as Calendar).apply {
+            set(Calendar.HOUR_OF_DAY, startHour)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= now.timeInMillis) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+        return (target.timeInMillis - now.timeInMillis).coerceAtLeast(0L)
+    }
+
+    fun scheduleNighttimeIndexing(context: Context) {
+        val appCtx = context.applicationContext
+        val prefs = IndexPreferences(appCtx)
+        val wm = WorkManager.getInstance(appCtx)
+
+        val constraints = Constraints.Builder()
+            .setRequiresCharging(true)
+            .setRequiresDeviceIdle(true)
+            .build()
+
+        // 1. Recurring nightly check
+        val periodic = PeriodicWorkRequestBuilder<NighttimeIndexWorker>(24, TimeUnit.HOURS)
+            .setConstraints(constraints)
+            .setInitialDelay(
+                computeDelayUntilNextNightWindowMs(prefs.nightStartHour, prefs.nightEndHour),
+                TimeUnit.MILLISECONDS,
+            )
+            .build()
+
+        wm.enqueueUniquePeriodicWork(
+            PERIODIC_WORK_NAME,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            periodic,
+        )
+
+        // 2. One-shot targeting the very next charging + idle + night window
+        val delayMs = computeDelayUntilNextNightWindowMs(prefs.nightStartHour, prefs.nightEndHour)
+        val nextNight = OneTimeWorkRequestBuilder<NighttimeIndexWorker>()
+            .setConstraints(constraints)
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .build()
+
+        wm.enqueueUniqueWork(
+            NEXT_NIGHT_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            nextNight,
+        )
+    }
+
+    fun triggerManualIndexNow(context: Context) {
+        val req = OneTimeWorkRequestBuilder<NighttimeIndexWorker>()
+            .setInputData(Data.Builder().putBoolean(KEY_MANUAL_OVERRIDE, true).build())
+            .build()
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            MANUAL_WORK_NAME,
+            ExistingWorkPolicy.KEEP,
+            req,
+        )
+    }
+
+    fun formatWindow(startHour: Int, endHour: Int): String =
+        "${startHour.toString().padStart(2, '0')}:00 – ${endHour.toString().padStart(2, '0')}:00"
+}

@@ -1,0 +1,568 @@
+package com.nessuno6.systemintelligence.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.sqrt
+
+/**
+ * Unified local SQLite + FTS5 + Float32 vector index for System Intelligence.
+ */
+class IndexDatabase private constructor(context: Context) :
+    SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE indexed_items (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                uri TEXT NOT NULL DEFAULT '',
+                mime_type TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                modified_ms INTEGER NOT NULL DEFAULT 0,
+                indexed_at_ms INTEGER NOT NULL DEFAULT 0,
+                lat REAL,
+                lng REAL,
+                embedding BLOB,
+                embedding_dim INTEGER NOT NULL DEFAULT 0,
+                model_signature TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX idx_items_type_ts ON indexed_items(type, timestamp_ms DESC)")
+        db.execSQL("CREATE INDEX idx_items_sig ON indexed_items(model_signature, embedding_dim)")
+
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE indexed_items_fts USING fts5(
+                item_id UNINDEXED,
+                title,
+                subtitle,
+                body_text,
+                tags,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE client_apps (
+                package_name TEXT PRIMARY KEY,
+                allowed INTEGER NOT NULL DEFAULT 1,
+                query_count INTEGER NOT NULL DEFAULT 0,
+                last_query_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE index_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER NOT NULL,
+                trigger_reason TEXT NOT NULL,
+                items_scanned INTEGER NOT NULL,
+                embeddings_generated INTEGER NOT NULL,
+                accelerator TEXT NOT NULL,
+                status TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Initial v1 schema
+    }
+
+    fun getModifiedMap(type: IndexedType): Map<String, Long> {
+        val map = HashMap<String, Long>()
+        readableDatabase.rawQuery(
+            "SELECT id, modified_ms FROM indexed_items WHERE type = ?",
+            arrayOf(type.key),
+        ).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getLong(1)
+            }
+        }
+        return map
+    }
+
+    fun upsertItem(item: IndexedItem) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("id", item.id)
+                put("type", item.type.key)
+                put("title", item.title)
+                put("subtitle", item.subtitle)
+                put("body_text", item.bodyText)
+                put("tags", item.tags)
+                put("uri", item.uri)
+                put("mime_type", item.mimeType)
+                put("path", item.path)
+                put("size_bytes", item.sizeBytes)
+                put("timestamp_ms", item.timestampMs)
+                put("modified_ms", item.modifiedMs)
+                put("indexed_at_ms", item.indexedAtMs)
+                if (item.lat != null) put("lat", item.lat) else putNull("lat")
+                if (item.lng != null) put("lng", item.lng) else putNull("lng")
+                if (item.embedding != null) {
+                    put("embedding", floatArrayToBytes(item.embedding))
+                    put("embedding_dim", item.embeddingDim)
+                    put("model_signature", item.modelSignature)
+                } else {
+                    putNull("embedding")
+                    put("embedding_dim", 0)
+                    put("model_signature", "")
+                }
+            }
+            db.insertWithOnConflict("indexed_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.delete("indexed_items_fts", "item_id = ?", arrayOf(item.id))
+            val fts = ContentValues().apply {
+                put("item_id", item.id)
+                put("title", item.title)
+                put("subtitle", item.subtitle)
+                put("body_text", item.bodyText)
+                put("tags", item.tags)
+            }
+            db.insert("indexed_items_fts", null, fts)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun updateEmbedding(itemId: String, vector: FloatArray, dim: Int, modelSignature: String) {
+        val cv = ContentValues().apply {
+            put("embedding", floatArrayToBytes(vector))
+            put("embedding_dim", dim)
+            put("model_signature", modelSignature)
+        }
+        writableDatabase.update("indexed_items", cv, "id = ?", arrayOf(itemId))
+    }
+
+    fun clearStaleEmbeddings(activeSignature: String, activeDim: Int) {
+        val cv = ContentValues().apply {
+            putNull("embedding")
+            put("embedding_dim", 0)
+            put("model_signature", "")
+        }
+        writableDatabase.update(
+            "indexed_items",
+            cv,
+            "embedding IS NOT NULL AND (model_signature != ? OR embedding_dim != ?)",
+            arrayOf(activeSignature, activeDim.toString()),
+        )
+    }
+
+    fun clearAllEmbeddings() {
+        val cv = ContentValues().apply {
+            putNull("embedding")
+            put("embedding_dim", 0)
+            put("model_signature", "")
+        }
+        writableDatabase.update("indexed_items", cv, null, null)
+    }
+
+    fun getItemsNeedingEmbeddings(limit: Int = 250): List<IndexedItem> {
+        val out = mutableListOf<IndexedItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM indexed_items
+            WHERE embedding IS NULL OR embedding_dim = 0
+            ORDER BY timestamp_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += cursorToItem(c, includeEmbedding = false)
+            }
+        }
+        return out
+    }
+
+    fun pruneMissingIds(type: IndexedType, existingIds: Set<String>) {
+        val current = getModifiedMap(type).keys
+        val toDelete = current - existingIds
+        if (toDelete.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (id in toDelete) {
+                db.delete("indexed_items", "id = ?", arrayOf(id))
+                db.delete("indexed_items_fts", "item_id = ?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun queryRecent(type: IndexedType? = null, limit: Int = 50): List<IndexedItem> {
+        val out = mutableListOf<IndexedItem>()
+        val sql = if (type != null) {
+            "SELECT * FROM indexed_items WHERE type = ? ORDER BY timestamp_ms DESC LIMIT ?"
+        } else {
+            "SELECT * FROM indexed_items ORDER BY timestamp_ms DESC LIMIT ?"
+        }
+        val args = if (type != null) arrayOf(type.key, limit.toString()) else arrayOf(limit.toString())
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) out += cursorToItem(c, includeEmbedding = false)
+        }
+        return out
+    }
+
+    /**
+     * Hybrid search combining SQLite FTS5 BM25 keyword matches with optional NPU semantic cosine similarity.
+     */
+    fun hybridSearch(
+        query: String,
+        typeFilter: IndexedType? = null,
+        queryEmbedding: FloatArray? = null,
+        modelSignature: String = "",
+        embeddingDim: Int = 0,
+        limit: Int = 40,
+    ): List<SearchHit> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            return queryRecent(typeFilter, limit).map { SearchHit(it, 1.0, "recent") }
+        }
+
+        val keywordScores = LinkedHashMap<String, Pair<IndexedItem, Double>>()
+        val ftsQuery = buildFtsQuery(trimmed)
+        if (ftsQuery.isNotEmpty()) {
+            val typeClause = if (typeFilter != null) "AND i.type = ?" else ""
+            val sql = """
+                SELECT i.*, bm25(indexed_items_fts, 4.0, 2.0, 1.0, 2.5) AS rank_score
+                FROM indexed_items_fts f
+                JOIN indexed_items i ON i.id = f.item_id
+                WHERE indexed_items_fts MATCH ? $typeClause
+                ORDER BY rank_score ASC
+                LIMIT ?
+            """.trimIndent()
+            val args = buildList {
+                add(ftsQuery)
+                if (typeFilter != null) add(typeFilter.key)
+                add((limit * 2).toString())
+            }.toTypedArray()
+
+            runCatching {
+                readableDatabase.rawQuery(sql, args).use { c ->
+                    val rankCol = c.getColumnIndex("rank_score")
+                    var rankIdx = 0
+                    while (c.moveToNext()) {
+                        val item = cursorToItem(c, includeEmbedding = false)
+                        val bm25 = if (rankCol >= 0) c.getDouble(rankCol) else 0.0
+                        val normScore = (1.0 / (1.0 + kotlin.math.abs(bm25) * 0.15)).coerceIn(0.2, 1.0) - (rankIdx * 0.002)
+                        keywordScores[item.id] = item to normScore.coerceAtLeast(0.05)
+                        rankIdx++
+                    }
+                }
+            }
+        }
+
+        // Substring fallback if FTS5 returned few results (e.g. filenames with underscores/extensions)
+        if (keywordScores.size < limit) {
+            val likeArg = "%$trimmed%"
+            val typeClause = if (typeFilter != null) "AND type = ?" else ""
+            val sql = """
+                SELECT * FROM indexed_items
+                WHERE (title LIKE ? OR subtitle LIKE ? OR tags LIKE ? OR path LIKE ?) $typeClause
+                ORDER BY timestamp_ms DESC
+                LIMIT ?
+            """.trimIndent()
+            val args = buildList {
+                add(likeArg); add(likeArg); add(likeArg); add(likeArg)
+                if (typeFilter != null) add(typeFilter.key)
+                add(limit.toString())
+            }.toTypedArray()
+
+            readableDatabase.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    val item = cursorToItem(c, includeEmbedding = false)
+                    if (item.id !in keywordScores) {
+                        val boost = if (item.title.startsWith(trimmed, ignoreCase = true)) 0.72 else 0.52
+                        keywordScores[item.id] = item to boost
+                    }
+                }
+            }
+        }
+
+        // Semantic vector search over items embedded with the matching NPU model space
+        val semanticScores = LinkedHashMap<String, Pair<IndexedItem, Double>>()
+        if (queryEmbedding != null && queryEmbedding.isNotEmpty() && modelSignature.isNotEmpty() && embeddingDim > 0) {
+            val typeClause = if (typeFilter != null) "AND type = ?" else ""
+            val sql = """
+                SELECT * FROM indexed_items
+                WHERE embedding IS NOT NULL AND model_signature = ? AND embedding_dim = ? $typeClause
+                ORDER BY timestamp_ms DESC
+                LIMIT 2500
+            """.trimIndent()
+            val args = buildList {
+                add(modelSignature)
+                add(embeddingDim.toString())
+                if (typeFilter != null) add(typeFilter.key)
+            }.toTypedArray()
+
+            readableDatabase.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    val item = cursorToItem(c, includeEmbedding = true)
+                    val vec = item.embedding ?: continue
+                    val sim = cosineSimilarity(queryEmbedding, vec)
+                    if (sim >= 0.28) {
+                        semanticScores[item.id] = item.copy(embedding = null) to sim
+                    }
+                }
+            }
+        }
+
+        val allIds = (keywordScores.keys + semanticScores.keys).toSet()
+        val combined = allIds.mapNotNull { id ->
+            val kw = keywordScores[id]
+            val sem = semanticScores[id]
+            val item = kw?.first ?: sem?.first ?: return@mapNotNull null
+            val score: Double
+            val source: String
+            when {
+                kw != null && sem != null -> {
+                    score = (kw.second * 0.45) + (sem.second * 0.75)
+                    source = "hybrid"
+                }
+                sem != null -> {
+                    score = sem.second
+                    source = "semantic"
+                }
+                else -> {
+                    score = kw!!.second
+                    source = "keyword"
+                }
+            }
+            SearchHit(item = item, score = score, matchSource = source)
+        }
+
+        return combined.sortedByDescending { it.score }.take(limit)
+    }
+
+    fun getStats(prefs: IndexPreferences): IndexStats {
+        var total = 0
+        var embedded = 0
+        val counts = LinkedHashMap<IndexedType, Int>()
+        readableDatabase.rawQuery(
+            "SELECT type, COUNT(*), SUM(CASE WHEN embedding IS NOT NULL AND embedding_dim > 0 THEN 1 ELSE 0 END) FROM indexed_items GROUP BY type",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val type = IndexedType.fromKey(c.getString(0)) ?: continue
+                val count = c.getInt(1)
+                val emb = c.getInt(2)
+                counts[type] = count
+                total += count
+                embedded += emb
+            }
+        }
+
+        var lastRunMs = 0L
+        var lastSummary = "Waiting for nighttime charging window"
+        readableDatabase.rawQuery(
+            "SELECT finished_at_ms, items_scanned, embeddings_generated, status FROM index_runs ORDER BY id DESC LIMIT 1",
+            null,
+        ).use { c ->
+            if (c.moveToFirst()) {
+                lastRunMs = c.getLong(0)
+                val scanned = c.getInt(1)
+                val emb = c.getInt(2)
+                val status = c.getString(3)
+                lastSummary = "$status • $scanned scanned, $emb NPU vectors"
+            }
+        }
+
+        return IndexStats(
+            totalItems = total,
+            embeddedItems = embedded,
+            countsByType = counts,
+            lastRunTimestampMs = lastRunMs,
+            lastRunSummary = lastSummary,
+            activeModelSignature = prefs.activeModelSignature,
+            activeEmbeddingDim = prefs.activeEmbeddingDim,
+        )
+    }
+
+    fun recordRun(
+        startedAtMs: Long,
+        finishedAtMs: Long,
+        trigger: String,
+        itemsScanned: Int,
+        embeddingsGenerated: Int,
+        accelerator: String,
+        status: String,
+    ) {
+        val cv = ContentValues().apply {
+            put("started_at_ms", startedAtMs)
+            put("finished_at_ms", finishedAtMs)
+            put("trigger_reason", trigger)
+            put("items_scanned", itemsScanned)
+            put("embeddings_generated", embeddingsGenerated)
+            put("accelerator", accelerator)
+            put("status", status)
+        }
+        writableDatabase.insert("index_runs", null, cv)
+    }
+
+    fun getRecentRuns(limit: Int = 10): List<IndexRunRecord> {
+        val out = mutableListOf<IndexRunRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, started_at_ms, finished_at_ms, trigger_reason, items_scanned, embeddings_generated, accelerator, status FROM index_runs ORDER BY id DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += IndexRunRecord(
+                    id = c.getLong(0),
+                    startedAtMs = c.getLong(1),
+                    finishedAtMs = c.getLong(2),
+                    trigger = c.getString(3),
+                    itemsScanned = c.getInt(4),
+                    embeddingsGenerated = c.getInt(5),
+                    accelerator = c.getString(6),
+                    status = c.getString(7),
+                )
+            }
+        }
+        return out
+    }
+
+    fun isClientAllowed(packageName: String): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT allowed FROM client_apps WHERE package_name = ?",
+            arrayOf(packageName),
+        ).use { c ->
+            if (c.moveToFirst()) return c.getInt(0) != 0
+        }
+        return true // Allowed by default once Android runtime permission ACCESS_INDEXED_FILES is granted
+    }
+
+    fun recordClientQuery(packageName: String) {
+        val now = System.currentTimeMillis()
+        writableDatabase.execSQL(
+            """
+            INSERT INTO client_apps (package_name, allowed, query_count, last_query_ms)
+            VALUES (?, 1, 1, ?)
+            ON CONFLICT(package_name) DO UPDATE SET
+                query_count = query_count + 1,
+                last_query_ms = excluded.last_query_ms
+            """.trimIndent(),
+            arrayOf<Any>(packageName, now),
+        )
+    }
+
+    fun setClientAllowed(packageName: String, allowed: Boolean) {
+        writableDatabase.execSQL(
+            """
+            INSERT INTO client_apps (package_name, allowed, query_count, last_query_ms)
+            VALUES (?, ?, 0, 0)
+            ON CONFLICT(package_name) DO UPDATE SET allowed = excluded.allowed
+            """.trimIndent(),
+            arrayOf<Any>(packageName, if (allowed) 1 else 0),
+        )
+    }
+
+    fun getRecordedClients(): Map<String, Triple<Boolean, Int, Long>> {
+        val map = LinkedHashMap<String, Triple<Boolean, Int, Long>>()
+        readableDatabase.rawQuery(
+            "SELECT package_name, allowed, query_count, last_query_ms FROM client_apps",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = Triple(c.getInt(1) != 0, c.getInt(2), c.getLong(3))
+            }
+        }
+        return map
+    }
+
+    private fun cursorToItem(c: Cursor, includeEmbedding: Boolean): IndexedItem {
+        val embBytes = if (includeEmbedding) c.getBlob(c.getColumnIndexOrThrow("embedding")) else null
+        return IndexedItem(
+            id = c.getString(c.getColumnIndexOrThrow("id")),
+            type = IndexedType.fromKey(c.getString(c.getColumnIndexOrThrow("type"))) ?: IndexedType.FILE,
+            title = c.getString(c.getColumnIndexOrThrow("title")),
+            subtitle = c.getString(c.getColumnIndexOrThrow("subtitle")),
+            bodyText = c.getString(c.getColumnIndexOrThrow("body_text")),
+            tags = c.getString(c.getColumnIndexOrThrow("tags")),
+            uri = c.getString(c.getColumnIndexOrThrow("uri")),
+            mimeType = c.getString(c.getColumnIndexOrThrow("mime_type")),
+            path = c.getString(c.getColumnIndexOrThrow("path")),
+            sizeBytes = c.getLong(c.getColumnIndexOrThrow("size_bytes")),
+            timestampMs = c.getLong(c.getColumnIndexOrThrow("timestamp_ms")),
+            modifiedMs = c.getLong(c.getColumnIndexOrThrow("modified_ms")),
+            indexedAtMs = c.getLong(c.getColumnIndexOrThrow("indexed_at_ms")),
+            lat = c.getColumnIndexOrThrow("lat").let { if (c.isNull(it)) null else c.getDouble(it) },
+            lng = c.getColumnIndexOrThrow("lng").let { if (c.isNull(it)) null else c.getDouble(it) },
+            embedding = embBytes?.let(::bytesToFloatArray),
+            embeddingDim = c.getInt(c.getColumnIndexOrThrow("embedding_dim")),
+            modelSignature = c.getString(c.getColumnIndexOrThrow("model_signature")),
+        )
+    }
+
+    companion object {
+        private const val DB_NAME = "system_intelligence_index.db"
+        private const val DB_VERSION = 1
+
+        @Volatile
+        private var instance: IndexDatabase? = null
+
+        fun getInstance(context: Context): IndexDatabase =
+            instance ?: synchronized(this) {
+                instance ?: IndexDatabase(context).also { instance = it }
+            }
+
+        fun floatArrayToBytes(values: FloatArray): ByteArray {
+            val buf = ByteBuffer.allocate(values.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            for (v in values) buf.putFloat(v)
+            return buf.array()
+        }
+
+        fun bytesToFloatArray(bytes: ByteArray): FloatArray {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val count = bytes.size / 4
+            return FloatArray(count) { buf.getFloat() }
+        }
+
+        fun cosineSimilarity(a: FloatArray, b: FloatArray): Double {
+            if (a.size != b.size || a.isEmpty()) return 0.0
+            var dot = 0.0
+            var normA = 0.0
+            var normB = 0.0
+            for (i in a.indices) {
+                val av = a[i].toDouble()
+                val bv = b[i].toDouble()
+                dot += av * bv
+                normA += av * av
+                normB += bv * bv
+            }
+            val denom = sqrt(normA) * sqrt(normB)
+            return if (denom > 0.0) dot / denom else 0.0
+        }
+
+        fun buildFtsQuery(raw: String): String {
+            val tokens = raw.lowercase()
+                .split(Regex("[^\\p{L}\\p{Nd}]+"))
+                .filter { it.isNotBlank() }
+                .take(8)
+            return tokens.joinToString(" ") { "$it*" }
+        }
+    }
+}
