@@ -93,6 +93,7 @@ class IndexDatabase private constructor(context: Context) :
         )
         db.execSQL("CREATE INDEX idx_photo_faces_person ON photo_faces(person_id)")
         db.execSQL("CREATE INDEX idx_photo_faces_item ON photo_faces(item_id)")
+        db.execSQL("CREATE TABLE face_scanned_photos (item_id TEXT PRIMARY KEY)")
 
         db.execSQL(
             """
@@ -152,6 +153,9 @@ class IndexDatabase private constructor(context: Context) :
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_photo_faces_person ON photo_faces(person_id)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_photo_faces_item ON photo_faces(item_id)")
+        }
+        if (oldVersion < 4) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS face_scanned_photos (item_id TEXT PRIMARY KEY)")
         }
     }
 
@@ -685,6 +689,28 @@ class IndexDatabase private constructor(context: Context) :
         }
     }
 
+    fun markPhotoFaceScanned(itemId: String) {
+        val cv = ContentValues().apply { put("item_id", itemId) }
+        writableDatabase.insertWithOnConflict("face_scanned_photos", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    fun getPhotosNeedingFaceScan(limit: Int = 150): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        readableDatabase.rawQuery(
+            """
+            SELECT i.id, i.uri FROM indexed_items i
+            LEFT JOIN face_scanned_photos s ON s.item_id = i.id
+            WHERE i.type = 'PHOTO' AND i.uri != '' AND s.item_id IS NULL
+            ORDER BY i.timestamp_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out += c.getString(0) to c.getString(1)
+        }
+        return out
+    }
+
     fun getPhotosForPerson(personId: Long, limit: Int = 60): List<IndexedItem> {
         val out = mutableListOf<IndexedItem>()
         readableDatabase.rawQuery(
@@ -752,7 +778,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         @Volatile
         private var instance: IndexDatabase? = null

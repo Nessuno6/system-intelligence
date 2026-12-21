@@ -847,6 +847,13 @@ private fun SettingsTab(
             OneUiSectionLabel("SECURITY & PRIVACY")
             OneUiCardGroup {
                 ToggleRow(
+                    title = "App Lock (Fingerprint / PIN)",
+                    summary = "Require biometrics or device PIN whenever opening System Intelligence",
+                    checked = state.appLockEnabled,
+                ) {
+                    viewModel.setSourceEnabled("app_lock", it)
+                }
+                ToggleRow(
                     title = "Lock External App Access",
                     summary = "Block all external apps from querying System Intelligence",
                     checked = state.lockExternalAccess,

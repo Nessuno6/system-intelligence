@@ -137,6 +137,7 @@ class PhotoVideoIndexer(
                                 }
                                 if (faceIndexer != null) {
                                     peopleNames = faceIndexer.indexFacesInBitmap(itemId, bmp)
+                                    db.markPhotoFaceScanned(itemId)
                                 }
                             } finally {
                                 bmp.recycle()

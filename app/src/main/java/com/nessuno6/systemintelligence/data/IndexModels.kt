@@ -132,6 +132,10 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("screen_privacy_lock", false)
         set(value) = prefs.edit().putBoolean("screen_privacy_lock", value).apply()
 
+    var appLockEnabled: Boolean
+        get() = prefs.getBoolean("app_lock_enabled", false)
+        set(value) = prefs.edit().putBoolean("app_lock_enabled", value).apply()
+
     var activeModelSignature: String
         get() = prefs.getString("active_model_signature", "").orEmpty()
         set(value) = prefs.edit().putString("active_model_signature", value).apply()

@@ -70,6 +70,7 @@ data class MainUiState(
     val enableFaceDetection: Boolean = true,
     val lockExternalAccess: Boolean = true,
     val screenPrivacyLock: Boolean = false,
+    val appLockEnabled: Boolean = false,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val people: List<PersonCluster> = emptyList(),
     val selectedPersonId: Long? = null,
@@ -142,6 +143,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     enableFaceDetection = prefs.enableFaceDetection,
                     lockExternalAccess = prefs.lockExternalAccess,
                     screenPrivacyLock = prefs.screenPrivacyLock,
+                    appLockEnabled = prefs.appLockEnabled,
                 )
             }
             if (_state.value.searchQuery.isBlank()) {
@@ -255,6 +257,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             "faces" -> prefs.enableFaceDetection = enabled
             "lock_external" -> prefs.lockExternalAccess = enabled
             "screen_privacy" -> prefs.screenPrivacyLock = enabled
+            "app_lock" -> prefs.appLockEnabled = enabled
         }
         refreshAll()
     }

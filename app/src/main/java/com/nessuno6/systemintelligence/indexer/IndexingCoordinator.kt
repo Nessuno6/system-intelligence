@@ -1,6 +1,7 @@
 package com.nessuno6.systemintelligence.indexer
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
@@ -128,6 +129,44 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
+            // Backfill face detection on previously indexed photos that haven't been face-scanned yet
+            if (prefs.indexPhotosVideos && prefs.enableFaceDetection && shouldContinue()) {
+                val pendingFaces = db.getPhotosNeedingFaceScan(limit = 150)
+                if (pendingFaces.isNotEmpty()) {
+                    updateProgress("Detecting faces in ${pendingFaces.size} photos...", totalScanned, totalEmbedded)
+                    FaceIndexer(appCtx, db).use { faceIndexer ->
+                        for ((idx, pair) in pendingFaces.withIndex()) {
+                            if (!shouldContinue()) break
+                            val (itemId, uriStr) = pair
+                            runCatching {
+                                val uri = Uri.parse(uriStr)
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                                var sample = 1
+                                while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) sample *= 2
+                                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                                val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                                if (bmp != null) {
+                                    try {
+                                        faceIndexer.indexFacesInBitmap(itemId, bmp)
+                                    } finally {
+                                        bmp.recycle()
+                                    }
+                                }
+                            }
+                            db.markPhotoFaceScanned(itemId)
+                            if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
+                                updateProgress(
+                                    "Face scan ${idx + 1}/${pendingFaces.size} photos...",
+                                    totalScanned,
+                                    totalEmbedded,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (prefs.enableNpuEmbeddings && shouldContinue()) {
                 updateProgress("Warming up ${npuInfo.vendor.displayName}...", totalScanned, totalEmbedded)
                 NpuEmbeddingEngine(appCtx).use { engine ->
@@ -144,52 +183,60 @@ object IndexingCoordinator {
                             prefs.activeEmbeddingDim = embStatus.outputDimension
                         }
 
-                        val pending = db.getItemsNeedingEmbeddings(limit = 300)
+                        val maxPerRun = if (trigger.contains("Manual", ignoreCase = true)) 400 else 5000
                         val embedBatchStart = System.currentTimeMillis()
-                        for ((idx, item) in pending.withIndex()) {
-                            if (!shouldContinue()) {
-                                status = "Paused (unplugged or outside night window)"
-                                break
-                            }
-                            val textForEmbedding = buildString {
-                                append(item.title)
-                                if (item.subtitle.isNotBlank()) append(". ").append(item.subtitle)
-                                if (item.bodyText.isNotBlank()) append("\n").append(item.bodyText)
-                                if (item.tags.isNotBlank()) append("\n").append(item.tags)
-                            }
-                            val imgUri = if (item.type == IndexedType.PHOTO && item.uri.isNotBlank()) {
-                                runCatching { Uri.parse(item.uri) }.getOrNull()
-                            } else {
-                                null
-                            }
+                        var quotaPaused = false
 
-                            try {
-                                val res = engine.embedDocument(textForEmbedding, item.title, imgUri)
-                                if (res != null) {
-                                    val (vec, sig) = res
-                                    db.updateEmbedding(item.id, vec, vec.size, sig)
-                                    if (prefs.activeModelSignature != sig || prefs.activeEmbeddingDim != vec.size) {
-                                        prefs.activeModelSignature = sig
-                                        prefs.activeEmbeddingDim = vec.size
-                                    }
-                                    totalEmbedded++
+                        while (totalEmbedded < maxPerRun && shouldContinue() && !quotaPaused) {
+                            val pending = db.getItemsNeedingEmbeddings(limit = 100)
+                            if (pending.isEmpty()) break
+
+                            for ((idx, item) in pending.withIndex()) {
+                                if (!shouldContinue()) {
+                                    status = "Paused (unplugged or outside night window)"
+                                    break
                                 }
-                            } catch (qp: NpuEmbeddingEngine.QuotaPausedException) {
-                                status = "Paused (AICore quota reached; will resume next window)"
-                                break
-                            }
+                                val textForEmbedding = buildString {
+                                    append(item.title)
+                                    if (item.subtitle.isNotBlank()) append(". ").append(item.subtitle)
+                                    if (item.bodyText.isNotBlank()) append("\n").append(item.bodyText)
+                                    if (item.tags.isNotBlank()) append("\n").append(item.tags)
+                                }
+                                val imgUri = if (item.type == IndexedType.PHOTO && item.uri.isNotBlank()) {
+                                    runCatching { Uri.parse(item.uri) }.getOrNull()
+                                } else {
+                                    null
+                                }
 
-                            if ((idx + 1) % 5 == 0 || idx == pending.lastIndex) {
-                                val elapsed = (System.currentTimeMillis() - embedBatchStart).coerceAtLeast(1L)
-                                val done = (idx + 1).coerceAtLeast(1)
-                                val remaining = (pending.size - done).coerceAtLeast(0)
-                                val liveEtaMs = (elapsed.toDouble() / done * remaining).toLong()
-                                updateProgress(
-                                    phase = "NPU embedding $done/${pending.size} (${npuInfo.vendor.displayName})",
-                                    scanned = totalScanned,
-                                    embedded = totalEmbedded,
-                                    etaMs = liveEtaMs,
-                                )
+                                try {
+                                    val res = engine.embedDocument(textForEmbedding, item.title, imgUri)
+                                    if (res != null) {
+                                        val (vec, sig) = res
+                                        db.updateEmbedding(item.id, vec, vec.size, sig)
+                                        if (prefs.activeModelSignature != sig || prefs.activeEmbeddingDim != vec.size) {
+                                            prefs.activeModelSignature = sig
+                                            prefs.activeEmbeddingDim = vec.size
+                                        }
+                                        totalEmbedded++
+                                    }
+                                } catch (qp: NpuEmbeddingEngine.QuotaPausedException) {
+                                    status = "Paused (AICore quota reached; will resume next window)"
+                                    quotaPaused = true
+                                    break
+                                }
+
+                                if (totalEmbedded % 5 == 0 || idx == pending.lastIndex) {
+                                    val elapsed = (System.currentTimeMillis() - embedBatchStart).coerceAtLeast(1L)
+                                    val done = totalEmbedded.coerceAtLeast(1)
+                                    val remaining = db.countPendingEmbeddings()
+                                    val liveEtaMs = (elapsed.toDouble() / done * remaining).toLong()
+                                    updateProgress(
+                                        phase = "NPU embedding $totalEmbedded done ($remaining left • ${npuInfo.vendor.displayName})",
+                                        scanned = totalScanned,
+                                        embedded = totalEmbedded,
+                                        etaMs = liveEtaMs,
+                                    )
+                                }
                             }
                         }
                         if (totalEmbedded > 0) {
@@ -202,7 +249,7 @@ object IndexingCoordinator {
                             prefs.measuredSampleCount += totalEmbedded
                         }
                     } else {
-                        status = "Completed (FTS5 index; AICore NPU unavailable)"
+                        status = "Completed (FTS4 index; AICore NPU unavailable)"
                     }
                 }
             }
