@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -72,9 +73,11 @@ fun PersonPhotosDialog(
     onOpenPhoto: (SearchHit) -> Unit,
     onRemovePhoto: (itemId: String) -> Unit,
     onAddPhoto: (itemId: String) -> Unit,
+    onSetCoverPhoto: (photoUri: String) -> Unit,
 ) {
     val c = OneUi.colors
-    var addingMode by remember { mutableStateOf(false) }
+    // 0 = Matched Photos (remove), 1 = Choose Cover Pic, 2 = Add Photos
+    var mode by remember { mutableStateOf(0) }
     val avatarBmp = remember(person.id, person.avatarPath) {
         runCatching {
             val f = File(person.avatarPath)
@@ -128,8 +131,11 @@ fun PersonPhotosDialog(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${linkedPhotos.size} photo(s) linked" +
-                            if (person.contactUri.isNotBlank()) " • Linked Contact" else "",
+                        text = listOfNotNull(
+                            person.relationship.takeIf { it.isNotBlank() },
+                            "${linkedPhotos.size} photo(s)",
+                            if (person.contactUri.isNotBlank()) "Linked Contact" else null,
+                        ).joinToString(" • "),
                         style = OneUi.type.listSecondary,
                         color = c.onSurfaceVariant,
                     )
@@ -146,38 +152,43 @@ fun PersonPhotosDialog(
                 }
             }
 
-            // Mode switcher chips: Linked Photos (with Remove) vs Add Photos
+            // Mode switcher chips: Linked Photos | Cover Pic | + Add Photos
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OneUiChip(
-                    text = "Matched Photos (${linkedPhotos.size})",
-                    selected = !addingMode,
-                    onClick = { addingMode = false },
+                    text = "Photos (${linkedPhotos.size})",
+                    selected = mode == 0,
+                    onClick = { mode = 0 },
                 )
                 OneUiChip(
-                    text = "+ Add Photos",
-                    selected = addingMode,
-                    onClick = { addingMode = true },
+                    text = "Change Cover",
+                    selected = mode == 1,
+                    onClick = { mode = 1 },
+                )
+                OneUiChip(
+                    text = "+ Add",
+                    selected = mode == 2,
+                    onClick = { mode = 2 },
                 )
             }
 
             Text(
-                text = if (addingMode) {
-                    "Tap any Gallery photo below to add it to ${person.name}."
-                } else {
-                    "Tap a photo to view it, or tap × to remove wrong matches."
+                text = when (mode) {
+                    1 -> "Tap any photo below to set it as ${person.name}'s high-res cover picture."
+                    2 -> "Tap any Gallery photo below to add it to ${person.name}."
+                    else -> "Tap a photo to view it, or tap × to remove wrong matches."
                 },
                 style = OneUi.type.caption,
                 color = c.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
             )
 
-            val displayList = if (addingMode) candidatePhotos else linkedPhotos
+            val displayList = if (mode == 2) candidatePhotos else linkedPhotos
             if (displayList.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -188,13 +199,13 @@ fun PersonPhotosDialog(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = if (addingMode) "No other indexed photos available" else "No photos linked to ${person.name}",
+                            text = if (mode == 2) "No other indexed photos available" else "No photos linked to ${person.name}",
                             style = OneUi.type.body,
                             color = c.onSurfaceVariant,
                         )
-                        if (!addingMode && candidatePhotos.isNotEmpty()) {
+                        if (mode != 2 && candidatePhotos.isNotEmpty()) {
                             Spacer(Modifier.height(12.dp))
-                            OneUiCapsuleButton("Add Photos") { addingMode = true }
+                            OneUiCapsuleButton("Add Photos") { mode = 2 }
                         }
                     }
                 }
@@ -209,16 +220,26 @@ fun PersonPhotosDialog(
                     items(displayList, key = { it.id }) { photo ->
                         PersonPhotoTile(
                             photo = photo,
-                            isAddMode = addingMode,
+                            mode = mode,
                             onTapPhoto = {
-                                if (addingMode) {
-                                    onAddPhoto(photo.id)
-                                } else {
-                                    onOpenPhoto(SearchHit(photo, 1.0, "face"))
+                                when (mode) {
+                                    1 -> {
+                                        onSetCoverPhoto(photo.uri)
+                                        mode = 0
+                                    }
+                                    2 -> onAddPhoto(photo.id)
+                                    else -> onOpenPhoto(SearchHit(photo, 1.0, "face"))
                                 }
                             },
                             onActionBadge = {
-                                if (addingMode) onAddPhoto(photo.id) else onRemovePhoto(photo.id)
+                                when (mode) {
+                                    1 -> {
+                                        onSetCoverPhoto(photo.uri)
+                                        mode = 0
+                                    }
+                                    2 -> onAddPhoto(photo.id)
+                                    else -> onRemovePhoto(photo.id)
+                                }
                             },
                         )
                     }
@@ -231,7 +252,7 @@ fun PersonPhotosDialog(
 @Composable
 private fun PersonPhotoTile(
     photo: IndexedItem,
-    isAddMode: Boolean,
+    mode: Int,
     onTapPhoto: () -> Unit,
     onActionBadge: () -> Unit,
 ) {
@@ -268,20 +289,34 @@ private fun PersonPhotoTile(
             )
         }
 
-        // Top-end Remove (×) or Add (+) pill badge
+        // Top-end Remove (×), Cover (★), or Add (+) pill badge
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(6.dp)
                 .size(28.dp)
                 .clip(CircleShape)
-                .background(if (isAddMode) c.accent else Color(0xCC17171A))
+                .background(
+                    when (mode) {
+                        1 -> c.positive
+                        2 -> c.accent
+                        else -> Color(0xCC17171A)
+                    },
+                )
                 .recoilClickable(RecoilKind.Button, CircleShape, onClick = onActionBadge),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = if (isAddMode) Icons.Rounded.Add else Icons.Rounded.Close, // ONEUI-FALLBACK
-                contentDescription = if (isAddMode) "Add photo" else "Remove photo",
+                imageVector = when (mode) {
+                    1 -> Icons.Rounded.Star // ONEUI-FALLBACK
+                    2 -> Icons.Rounded.Add // ONEUI-FALLBACK
+                    else -> Icons.Rounded.Close // ONEUI-FALLBACK
+                },
+                contentDescription = when (mode) {
+                    1 -> "Set as cover"
+                    2 -> "Add photo"
+                    else -> "Remove photo"
+                },
                 tint = Color.White,
                 modifier = Modifier.size(16.dp),
             )

@@ -64,6 +64,9 @@ data class PersonCluster(
     val isNamed: Boolean,
     val contactUri: String = "",
     val distinctDays: Int = 1,
+    val relationship: String = "",
+    val avatarScore: Float = 0f,
+    val avatarLocked: Boolean = false,
 )
 
 data class ClientAppRecord(

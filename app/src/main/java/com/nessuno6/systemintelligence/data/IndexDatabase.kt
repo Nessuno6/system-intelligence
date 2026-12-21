@@ -76,6 +76,9 @@ class IndexDatabase private constructor(context: Context) :
                 is_named INTEGER NOT NULL DEFAULT 0,
                 avatar_path TEXT NOT NULL DEFAULT '',
                 contact_uri TEXT NOT NULL DEFAULT '',
+                relationship TEXT NOT NULL DEFAULT '',
+                avatar_score REAL NOT NULL DEFAULT 0,
+                avatar_locked INTEGER NOT NULL DEFAULT 0,
                 descriptor BLOB,
                 created_at_ms INTEGER NOT NULL DEFAULT 0
             )
@@ -176,6 +179,11 @@ class IndexDatabase private constructor(context: Context) :
                 db.execSQL("DELETE FROM people")
                 db.execSQL("DELETE FROM face_scanned_photos")
             }
+        }
+        if (oldVersion < 8) {
+            runCatching { db.execSQL("ALTER TABLE people ADD COLUMN relationship TEXT NOT NULL DEFAULT ''") }
+            runCatching { db.execSQL("ALTER TABLE people ADD COLUMN avatar_score REAL NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE people ADD COLUMN avatar_locked INTEGER NOT NULL DEFAULT 0") }
         }
     }
 
@@ -285,8 +293,17 @@ class IndexDatabase private constructor(context: Context) :
         }
     }
 
-    fun updatePersonAvatarPath(personId: Long, avatarPath: String) {
-        val cv = ContentValues().apply { put("avatar_path", avatarPath) }
+    fun updatePersonAvatarPath(
+        personId: Long,
+        avatarPath: String,
+        avatarScore: Float? = null,
+        locked: Boolean? = null,
+    ) {
+        val cv = ContentValues().apply {
+            put("avatar_path", avatarPath)
+            if (avatarScore != null) put("avatar_score", avatarScore)
+            if (locked != null) put("avatar_locked", if (locked) 1 else 0)
+        }
         writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
     }
 
@@ -672,6 +689,9 @@ class IndexDatabase private constructor(context: Context) :
                 p.is_named,
                 p.avatar_path,
                 p.contact_uri,
+                p.relationship,
+                p.avatar_score,
+                p.avatar_locked,
                 p.descriptor,
                 COUNT(f.item_id) AS cnt,
                 COUNT(DISTINCT date(i.timestamp_ms / 1000, 'unixepoch', 'localtime')) AS distinct_days
@@ -684,15 +704,18 @@ class IndexDatabase private constructor(context: Context) :
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                val descBytes = c.getBlob(5)
+                val descBytes = c.getBlob(8)
                 val cluster = PersonCluster(
                     id = c.getLong(0),
                     name = c.getString(1),
                     isNamed = c.getInt(2) != 0,
                     avatarPath = c.getString(3),
                     contactUri = c.getString(4).orEmpty(),
-                    photoCount = c.getInt(6),
-                    distinctDays = c.getInt(7),
+                    relationship = c.getString(5).orEmpty(),
+                    avatarScore = c.getFloat(6),
+                    avatarLocked = c.getInt(7) != 0,
+                    photoCount = c.getInt(9),
+                    distinctDays = c.getInt(10),
                 )
                 out += cluster to descBytes?.let(::bytesToFloatArray)
             }
@@ -739,11 +762,18 @@ class IndexDatabase private constructor(context: Context) :
         }
     }
 
-    fun createPerson(name: String, avatarPath: String, descriptor: FloatArray): Long {
+    fun createPerson(
+        name: String,
+        avatarPath: String,
+        descriptor: FloatArray,
+        avatarScore: Float = 0f,
+    ): Long {
         val cv = ContentValues().apply {
             put("name", name)
             put("is_named", 0)
             put("avatar_path", avatarPath)
+            put("avatar_score", avatarScore)
+            put("avatar_locked", 0)
             put("descriptor", floatArrayToBytes(descriptor))
             put("created_at_ms", System.currentTimeMillis())
         }
@@ -759,18 +789,28 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("photo_faces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun renamePerson(personId: Long, rawName: String, contactUri: String = "") {
+    fun renamePerson(
+        personId: Long,
+        rawName: String,
+        contactUri: String = "",
+        relationship: String? = null,
+    ) {
         val clean = rawName.trim()
-        if (clean.isEmpty()) return
+        val cleanRel = relationship?.trim()
         val db = writableDatabase
         db.beginTransaction()
         try {
             val cv = ContentValues().apply {
-                put("name", clean)
-                put("is_named", 1)
+                if (clean.isNotEmpty()) {
+                    put("name", clean)
+                    put("is_named", 1)
+                }
                 if (contactUri.isNotBlank()) put("contact_uri", contactUri)
+                if (cleanRel != null) put("relationship", cleanRel)
             }
-            db.update("people", cv, "id = ?", arrayOf(personId.toString()))
+            if (cv.size() > 0) {
+                db.update("people", cv, "id = ?", arrayOf(personId.toString()))
+            }
 
             val itemIds = mutableListOf<String>()
             db.rawQuery(
@@ -822,16 +862,27 @@ class IndexDatabase private constructor(context: Context) :
     }
 
     private fun refreshPhotoPeopleTags(db: SQLiteDatabase, itemId: String) {
-        val names = mutableListOf<String>()
+        val labels = mutableListOf<String>()
         db.rawQuery(
             """
-            SELECT p.name FROM people p
+            SELECT p.name, p.relationship, p.is_named FROM people p
             JOIN photo_faces f ON f.person_id = p.id
-            WHERE f.item_id = ? AND p.is_named = 1
+            WHERE f.item_id = ? AND (p.is_named = 1 OR p.relationship != '')
             """.trimIndent(),
             arrayOf(itemId),
         ).use { c ->
-            while (c.moveToNext()) names += c.getString(0)
+            while (c.moveToNext()) {
+                val n = c.getString(0)
+                val rel = c.getString(1).orEmpty().trim()
+                val isNamed = c.getInt(2) != 0
+                val entry = when {
+                    isNamed && rel.isNotBlank() -> "$n ($rel)"
+                    isNamed -> n
+                    rel.isNotBlank() -> rel
+                    else -> ""
+                }
+                if (entry.isNotBlank()) labels += entry
+            }
         }
         db.rawQuery(
             "SELECT title, subtitle, body_text, tags FROM indexed_items WHERE id = ?",
@@ -843,8 +894,8 @@ class IndexDatabase private constructor(context: Context) :
                 val body = c.getString(2)
                 val existingTags = c.getString(3)
                 val baseTags = existingTags.substringBefore(" | people:").trim()
-                val updatedTags = if (names.isNotEmpty()) {
-                    "$baseTags | people: ${names.joinToString(", ")}"
+                val updatedTags = if (labels.isNotEmpty()) {
+                    "$baseTags | people: ${labels.joinToString(", ")}"
                 } else {
                     baseTags
                 }
@@ -986,7 +1037,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 7
+        private const val DB_VERSION = 8
 
         @Volatile
         private var instance: IndexDatabase? = null

@@ -21,6 +21,7 @@ import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.data.SearchHit
+import com.nessuno6.systemintelligence.indexer.FaceIndexer
 import com.nessuno6.systemintelligence.indexer.IndexEstimate
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
@@ -315,10 +316,26 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun renamePerson(personId: Long, newName: String, contactUri: String = "") {
+    fun setPersonCoverPhoto(personId: Long, photoUri: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            db.renamePerson(personId, newName, contactUri)
-            val people = db.getPeople()
+            FaceIndexer(ctx, db).use { indexer ->
+                indexer.setCustomCoverFromUri(personId, photoUri)
+            }
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
+            val updatedPerson = people.firstOrNull { it.id == personId }
+            _state.update { it.copy(people = people, inspectingPerson = updatedPerson) }
+        }
+    }
+
+    fun renamePerson(
+        personId: Long,
+        newName: String,
+        contactUri: String = "",
+        relationship: String? = null,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.renamePerson(personId, newName, contactUri, relationship)
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
             val updatedInspecting = _state.value.inspectingPerson?.let { cur ->
                 if (cur.id == personId) people.firstOrNull { it.id == personId } else cur
             }

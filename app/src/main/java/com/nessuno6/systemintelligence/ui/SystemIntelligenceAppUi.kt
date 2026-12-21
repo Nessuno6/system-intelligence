@@ -225,6 +225,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 onOpenPhoto = { hit -> viewModel.openIndexedItem(hit) },
                 onRemovePhoto = { itemId -> viewModel.removePhotoFromPerson(itemId, person.id) },
                 onAddPhoto = { itemId -> viewModel.addPhotoToPerson(itemId, person.id) },
+                onSetCoverPhoto = { photoUri -> viewModel.setPersonCoverPhoto(person.id, photoUri) },
             )
         }
 
@@ -477,7 +478,7 @@ private fun HomeTab(
                 contacts = state.contacts,
                 selectedPersonId = state.selectedPersonId,
                 onSelectPerson = { viewModel.openPersonGallery(it) },
-                onRenamePerson = { id, name, contactUri -> viewModel.renamePerson(id, name, contactUri) },
+                onRenamePerson = { id, name, contactUri, rel -> viewModel.renamePerson(id, name, contactUri, rel) },
             )
         }
 
@@ -584,6 +585,7 @@ private fun PeopleTab(
     val c = OneUi.colors
     var renamingPerson by remember { mutableStateOf<PersonCluster?>(null) }
     var draftName by remember { mutableStateOf("") }
+    var draftRelationship by remember { mutableStateOf("") }
 
     OneUiHeroScaffold(
         title = "People",
@@ -726,10 +728,11 @@ private fun PeopleTab(
                                 textAlign = TextAlign.Center,
                             )
                             Text(
-                                text = "${person.photoCount} items",
+                                text = person.relationship.ifBlank { "${person.photoCount} items" },
                                 style = OneUi.type.caption,
-                                color = c.onSurfaceVariant,
+                                color = if (person.relationship.isNotBlank()) c.accent else c.onSurfaceVariant,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Spacer(Modifier.height(4.dp))
                             Row(
@@ -741,6 +744,7 @@ private fun PeopleTab(
                                     .recoilClickable(RecoilKind.Button, CircleShape) {
                                         renamingPerson = person
                                         draftName = if (person.isNamed) person.name else ""
+                                        draftRelationship = person.relationship
                                     }
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             ) {
@@ -763,63 +767,17 @@ private fun PeopleTab(
     }
 
     renamingPerson?.let { person ->
-        val filteredContacts = remember(draftName, state.contacts) {
-            val q = draftName.trim()
-            if (q.isEmpty()) state.contacts.take(12)
-            else state.contacts.filter { it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true) }.take(12)
-        }
-        AlertDialog(
-            onDismissRequest = { renamingPerson = null },
-            containerColor = c.surface,
-            shape = OneUiShapes.Panel,
-            title = {
-                Text("Name or link contact", style = OneUi.type.sectionHeader, color = c.onSurface)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "${person.photoCount} item(s) across ${person.distinctDays} day(s).",
-                        style = OneUi.type.listSecondary,
-                        color = c.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = draftName,
-                        onValueChange = { draftName = it },
-                        singleLine = true,
-                        placeholder = { Text("Type name or search contacts...") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (filteredContacts.isNotEmpty()) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 200.dp),
-                        ) {
-                            items(filteredContacts, key = { it.id }) { contact ->
-                                OneUiListRow(
-                                    title = contact.title,
-                                    summary = contact.subtitle.takeIf { it.isNotBlank() },
-                                    showDivider = true,
-                                    onClick = {
-                                        viewModel.renamePerson(person.id, contact.title, contact.uri)
-                                        renamingPerson = null
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                OneUiTextButton("Save") {
-                    if (draftName.isNotBlank()) {
-                        viewModel.renamePerson(person.id, draftName, "")
-                    }
-                    renamingPerson = null
-                }
-            },
-            dismissButton = {
-                OneUiTextButton("Cancel") { renamingPerson = null }
+        RenameAndLinkPersonDialog(
+            person = person,
+            contacts = state.contacts,
+            draftName = draftName,
+            onDraftNameChange = { draftName = it },
+            draftRelationship = draftRelationship,
+            onDraftRelationshipChange = { draftRelationship = it },
+            onDismiss = { renamingPerson = null },
+            onSave = { name, contactUri, rel ->
+                viewModel.renamePerson(person.id, name, contactUri, rel)
+                renamingPerson = null
             },
         )
     }
@@ -882,7 +840,7 @@ private fun SearchTab(
                         contacts = state.contacts,
                         selectedPersonId = state.selectedPersonId,
                         onSelectPerson = { viewModel.openPersonGallery(it) },
-                        onRenamePerson = { id, name, contactUri -> viewModel.renamePerson(id, name, contactUri) },
+                        onRenamePerson = { id, name, contactUri, rel -> viewModel.renamePerson(id, name, contactUri, rel) },
                     )
                     Spacer(Modifier.height(10.dp))
                 }
@@ -1249,11 +1207,12 @@ private fun PeopleStripCard(
     contacts: List<IndexedItem>,
     selectedPersonId: Long?,
     onSelectPerson: (PersonCluster) -> Unit,
-    onRenamePerson: (Long, String, String) -> Unit,
+    onRenamePerson: (Long, String, String, String?) -> Unit,
 ) {
     val c = OneUi.colors
     var renamingPerson by remember { mutableStateOf<PersonCluster?>(null) }
     var draftName by remember { mutableStateOf("") }
+    var draftRelationship by remember { mutableStateOf("") }
 
     OneUiCardGroup {
         if (people.isEmpty()) {
@@ -1326,13 +1285,18 @@ private fun PeopleStripCard(
                                 .recoilClickable(RecoilKind.Button, CircleShape) {
                                     renamingPerson = person
                                     draftName = if (person.isNamed) person.name else ""
+                                    draftRelationship = person.relationship
                                 }
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                text = if (person.contactUri.isNotBlank()) "${person.photoCount} • Linked" else "${person.photoCount} • Name",
+                                text = when {
+                                    person.relationship.isNotBlank() -> person.relationship
+                                    person.contactUri.isNotBlank() -> "${person.photoCount} • Linked"
+                                    else -> "${person.photoCount} • Name"
+                                },
                                 style = OneUi.type.navLabel,
-                                color = if (person.contactUri.isNotBlank()) c.positive else c.onSurfaceVariant,
+                                color = if (person.relationship.isNotBlank() || person.contactUri.isNotBlank()) c.positive else c.onSurfaceVariant,
                                 maxLines = 1,
                             )
                             Spacer(Modifier.width(2.dp))
@@ -1345,66 +1309,114 @@ private fun PeopleStripCard(
     }
 
     renamingPerson?.let { person ->
-        val filteredContacts = remember(draftName, contacts) {
-            val q = draftName.trim()
-            if (q.isEmpty()) contacts.take(12)
-            else contacts.filter { it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true) }.take(12)
-        }
-        AlertDialog(
-            onDismissRequest = { renamingPerson = null },
-            containerColor = c.surface,
-            shape = OneUiShapes.Panel,
-            title = {
-                Text("Name or link contact", style = OneUi.type.sectionHeader, color = c.onSurface)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "${person.photoCount} photo(s) across ${person.distinctDays} day(s).",
-                        style = OneUi.type.listSecondary,
-                        color = c.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = draftName,
-                        onValueChange = { draftName = it },
-                        singleLine = true,
-                        placeholder = { Text("Type name or search contacts...") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (filteredContacts.isNotEmpty()) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 200.dp),
-                        ) {
-                            items(filteredContacts, key = { it.id }) { contact ->
-                                OneUiListRow(
-                                    title = contact.title,
-                                    summary = contact.subtitle.takeIf { it.isNotBlank() },
-                                    showDivider = true,
-                                    onClick = {
-                                        onRenamePerson(person.id, contact.title, contact.uri)
-                                        renamingPerson = null
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                OneUiTextButton("Save") {
-                    if (draftName.isNotBlank()) {
-                        onRenamePerson(person.id, draftName, "")
-                    }
-                    renamingPerson = null
-                }
-            },
-            dismissButton = {
-                OneUiTextButton("Cancel") { renamingPerson = null }
+        RenameAndLinkPersonDialog(
+            person = person,
+            contacts = contacts,
+            draftName = draftName,
+            onDraftNameChange = { draftName = it },
+            draftRelationship = draftRelationship,
+            onDraftRelationshipChange = { draftRelationship = it },
+            onDismiss = { renamingPerson = null },
+            onSave = { name, contactUri, rel ->
+                onRenamePerson(person.id, name, contactUri, rel)
+                renamingPerson = null
             },
         )
     }
+}
+
+private val RELATIONSHIP_PRESETS = listOf(
+    "Me", "Partner", "Mom", "Dad", "Brother", "Sister", "Son", "Daughter", "Friend", "Family", "Colleague",
+)
+
+@Composable
+private fun RenameAndLinkPersonDialog(
+    person: PersonCluster,
+    contacts: List<IndexedItem>,
+    draftName: String,
+    onDraftNameChange: (String) -> Unit,
+    draftRelationship: String,
+    onDraftRelationshipChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (name: String, contactUri: String, relationship: String) -> Unit,
+) {
+    val c = OneUi.colors
+    val filteredContacts = remember(draftName, contacts) {
+        val q = draftName.trim()
+        if (q.isEmpty()) contacts.take(10)
+        else contacts.filter { it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true) }.take(10)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.surface,
+        shape = OneUiShapes.Panel,
+        title = {
+            Text("Name, relationship & contact", style = OneUi.type.sectionHeader, color = c.onSurface)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${person.photoCount} item(s) across ${person.distinctDays} day(s).",
+                    style = OneUi.type.listSecondary,
+                    color = c.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = draftName,
+                    onValueChange = onDraftNameChange,
+                    singleLine = true,
+                    placeholder = { Text("Type name or search contacts...") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Relationship", style = OneUi.type.caption, color = c.onSurfaceVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OneUiChip("None", draftRelationship.isBlank()) { onDraftRelationshipChange("") }
+                    RELATIONSHIP_PRESETS.forEach { preset ->
+                        OneUiChip(
+                            text = preset,
+                            selected = draftRelationship.equals(preset, ignoreCase = true),
+                        ) { onDraftRelationshipChange(preset) }
+                    }
+                }
+                if (filteredContacts.isNotEmpty()) {
+                    Text("Link a contact", style = OneUi.type.caption, color = c.onSurfaceVariant)
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 160.dp),
+                    ) {
+                        items(filteredContacts, key = { it.id }) { contact ->
+                            OneUiListRow(
+                                title = contact.title,
+                                summary = contact.subtitle.takeIf { it.isNotBlank() },
+                                showDivider = true,
+                                onClick = {
+                                    onSave(contact.title, contact.uri, draftRelationship)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            OneUiTextButton("Save") {
+                if (draftName.isNotBlank() || draftRelationship.isNotBlank()) {
+                    onSave(draftName, "", draftRelationship)
+                } else {
+                    onDismiss()
+                }
+            }
+        },
+        dismissButton = {
+            OneUiTextButton("Cancel", onClick = onDismiss)
+        },
+    )
 }
 
 @Composable
