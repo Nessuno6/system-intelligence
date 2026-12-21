@@ -3,6 +3,7 @@ package com.nessuno6.systemintelligence.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -70,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.nessuno6.systemintelligence.data.IndexedItem
+import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FaceIndexer
@@ -123,11 +126,11 @@ fun PersonPhotosDialog(
         }.getOrNull()
     }
 
-    val heroPhotoUri = linkedPhotos.firstOrNull()?.uri.orEmpty()
-    var heroBmp by remember(heroPhotoUri) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(heroPhotoUri) {
-        heroBmp = if (heroPhotoUri.isNotBlank()) {
-            loadThumbBitmap(context, heroPhotoUri, 1080)?.asImageBitmap()
+    val heroItem = linkedPhotos.firstOrNull { it.type == IndexedType.PHOTO } ?: linkedPhotos.firstOrNull()
+    var heroBmp by remember(heroItem?.id, heroItem?.uri, heroItem?.videoFrameTimeUs) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(heroItem?.id, heroItem?.uri, heroItem?.videoFrameTimeUs) {
+        heroBmp = if (heroItem != null && heroItem.uri.isNotBlank()) {
+            loadMediaThumbBitmap(context, heroItem, 1080)?.asImageBitmap()
         } else {
             null
         }
@@ -891,10 +894,10 @@ private fun GalleryPhotoCell(
 ) {
     val c = OneUi.colors
     val context = LocalContext.current
-    var thumb by remember(photo.uri) { mutableStateOf<ImageBitmap?>(null) }
+    var thumb by remember(photo.id, photo.uri, photo.videoFrameTimeUs) { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(photo.uri) {
-        thumb = loadThumbBitmap(context, photo.uri, 256)?.asImageBitmap()
+    LaunchedEffect(photo.id, photo.uri, photo.videoFrameTimeUs) {
+        thumb = loadMediaThumbBitmap(context, photo, 256)?.asImageBitmap()
     }
 
     Box(
@@ -918,6 +921,25 @@ private fun GalleryPhotoCell(
                 tint = c.onSurfaceVariant,
                 modifier = Modifier.size(22.dp).align(Alignment.Center),
             )
+        }
+
+        if (photo.type == IndexedType.VIDEO) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xB317171A)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow, // ONEUI-FALLBACK
+                    contentDescription = "Video",
+                    tint = Color(0xFFFCFCFF),
+                    modifier = Modifier.size(14.dp),
+                )
+            }
         }
 
         if (mode == 1 || mode == 2 || mode == 4) {
@@ -1013,9 +1035,39 @@ private fun MergeCandidateTile(
     }
 }
 
-private suspend fun loadThumbBitmap(context: Context, uriStr: String, maxPx: Int): Bitmap? =
+private suspend fun loadMediaThumbBitmap(context: Context, item: IndexedItem, maxPx: Int): Bitmap? =
     withContext(Dispatchers.IO) {
         runCatching {
-            FaceIndexer.decodeUprightBitmap(context, Uri.parse(uriStr), maxPx)
+            val uri = Uri.parse(item.uri)
+            if (item.type == IndexedType.VIDEO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    val targetUs = item.videoFrameTimeUs.coerceAtLeast(0L)
+                    val frame = retriever.getFrameAtTime(targetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: return@runCatching null
+                    val w = frame.width
+                    val h = frame.height
+                    val longest = maxOf(w, h)
+                    if (longest > maxPx && longest > 0) {
+                        val scale = maxPx.toFloat() / longest.toFloat()
+                        val scaled = Bitmap.createScaledBitmap(
+                            frame,
+                            (w * scale).toInt().coerceAtLeast(1),
+                            (h * scale).toInt().coerceAtLeast(1),
+                            true,
+                        )
+                        if (scaled !== frame && !frame.isRecycled) frame.recycle()
+                        scaled
+                    } else {
+                        frame
+                    }
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            } else {
+                FaceIndexer.decodeUprightBitmap(context, uri, maxPx)
+            }
         }.getOrNull()
     }

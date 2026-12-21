@@ -215,7 +215,7 @@ object IndexingCoordinator {
                                                         val frame = retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                                                         if (frame != null) {
                                                             try {
-                                                                faceIndexer.indexFacesInBitmap(itemId, frame)
+                                                                faceIndexer.indexFacesInBitmap(itemId, frame, frameTimeUs = tUs)
                                                             } finally {
                                                                 if (!frame.isRecycled) frame.recycle()
                                                             }

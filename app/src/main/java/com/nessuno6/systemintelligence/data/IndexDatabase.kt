@@ -93,6 +93,7 @@ class IndexDatabase private constructor(context: Context) :
                 item_id TEXT NOT NULL,
                 person_id INTEGER NOT NULL,
                 confidence REAL NOT NULL DEFAULT 1.0,
+                frame_time_us INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(item_id, person_id)
             )
             """.trimIndent(),
@@ -188,6 +189,9 @@ class IndexDatabase private constructor(context: Context) :
         }
         if (oldVersion < 9) {
             runCatching { db.execSQL("ALTER TABLE people ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0") }
+        }
+        if (oldVersion < 10) {
+            runCatching { db.execSQL("ALTER TABLE photo_faces ADD COLUMN frame_time_us INTEGER NOT NULL DEFAULT 0") }
         }
     }
 
@@ -1012,11 +1016,12 @@ class IndexDatabase private constructor(context: Context) :
         return writableDatabase.insert("people", null, cv)
     }
 
-    fun linkPhotoFace(itemId: String, personId: Long, confidence: Float) {
+    fun linkPhotoFace(itemId: String, personId: Long, confidence: Float, frameTimeUs: Long = 0L) {
         val cv = ContentValues().apply {
             put("item_id", itemId)
             put("person_id", personId)
             put("confidence", confidence)
+            put("frame_time_us", frameTimeUs)
         }
         writableDatabase.insertWithOnConflict("photo_faces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -1166,8 +1171,8 @@ class IndexDatabase private constructor(context: Context) :
             // 1. Reassign all photo_faces links from source -> target without violating PRIMARY KEY(item_id, person_id)
             db.execSQL(
                 """
-                INSERT OR IGNORE INTO photo_faces(item_id, person_id, confidence)
-                SELECT item_id, ?, confidence FROM photo_faces WHERE person_id = ?
+                INSERT OR IGNORE INTO photo_faces(item_id, person_id, confidence, frame_time_us)
+                SELECT item_id, ?, confidence, frame_time_us FROM photo_faces WHERE person_id = ?
                 """.trimIndent(),
                 arrayOf<Any>(targetPersonId, sourcePersonId),
             )
@@ -1390,7 +1395,7 @@ class IndexDatabase private constructor(context: Context) :
         val out = mutableListOf<IndexedItem>()
         readableDatabase.rawQuery(
             """
-            SELECT i.* FROM indexed_items i
+            SELECT i.*, f.frame_time_us FROM indexed_items i
             JOIN photo_faces f ON f.item_id = i.id
             WHERE f.person_id = ?
             ORDER BY i.timestamp_ms DESC
@@ -1398,7 +1403,12 @@ class IndexDatabase private constructor(context: Context) :
             """.trimIndent(),
             arrayOf(personId.toString(), limit.toString()),
         ).use { c ->
-            while (c.moveToNext()) out += cursorToItem(c, includeEmbedding = false)
+            val frameIdx = c.getColumnIndex("frame_time_us")
+            while (c.moveToNext()) {
+                val item = cursorToItem(c, includeEmbedding = false)
+                val ft = if (frameIdx >= 0) c.getLong(frameIdx) else 0L
+                out += if (ft > 0L) item.copy(videoFrameTimeUs = ft) else item
+            }
         }
         return out
     }
@@ -1455,7 +1465,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 9
+        private const val DB_VERSION = 10
 
         @Volatile
         private var instance: IndexDatabase? = null

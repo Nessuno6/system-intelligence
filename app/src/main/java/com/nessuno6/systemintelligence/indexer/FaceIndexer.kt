@@ -52,7 +52,11 @@ class FaceIndexer(
         if (!nomedia.exists()) runCatching { nomedia.createNewFile() }
     }
 
-    suspend fun indexFacesInBitmap(itemId: String, bitmap: Bitmap): List<String> {
+    suspend fun indexFacesInBitmap(
+        itemId: String,
+        bitmap: Bitmap,
+        frameTimeUs: Long = 0L,
+    ): List<String> {
         val useArcFace = arcFace?.ensureReady() == true
         val useFallback = !useArcFace && (fallbackFaceNet?.ensureReady() == true)
         if (!useArcFace && !useFallback) return emptyList()
@@ -127,7 +131,7 @@ class FaceIndexer(
                         ) to updated
                     }
 
-                    db.linkPhotoFace(itemId, person.id, bestSim.toFloat())
+                    db.linkPhotoFace(itemId, person.id, bestSim.toFloat(), frameTimeUs)
                     if (person.isNamed && person.name.isNotBlank()) {
                         matchedNamedPeople += person.name
                     }
@@ -151,7 +155,7 @@ class FaceIndexer(
                         avatarScore = qualityScore,
                     )
                     if (newId > 0L) {
-                        db.linkPhotoFace(itemId, newId, 1.0f)
+                        db.linkPhotoFace(itemId, newId, 1.0f, frameTimeUs)
                         existing += PersonCluster(
                             id = newId,
                             name = "Person $nextNum",

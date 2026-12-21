@@ -38,6 +38,7 @@ data class IndexedItem(
     val embedding: FloatArray? = null,
     val embeddingDim: Int = 0,
     val modelSignature: String = "",
+    val videoFrameTimeUs: Long = 0L,
 )
 
 data class SearchHit(
