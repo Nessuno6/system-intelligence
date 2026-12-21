@@ -107,4 +107,14 @@ class SystemIntelligenceUnitTest {
         assertEquals("Up to date", IndexEstimator.formatDuration(0L))
         assertEquals("1h 5m", IndexEstimator.formatDuration(3_900_000L))
     }
+
+    @Test
+    fun blendDescriptorsWeightedAndNormalized() {
+        val a = floatArrayOf(1f, 0f)
+        val b = floatArrayOf(0f, 1f)
+        val merged = IndexDatabase.blendDescriptors(a, 3, b, 4)!!
+        // (3, 4) normalized -> (0.6, 0.8)
+        assertEquals(0.6f, merged[0], 1e-5f)
+        assertEquals(0.8f, merged[1], 1e-5f)
+    }
 }

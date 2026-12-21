@@ -699,7 +699,7 @@ class IndexDatabase private constructor(context: Context) :
             LEFT JOIN photo_faces f ON f.person_id = p.id
             LEFT JOIN indexed_items i ON i.id = f.item_id
             GROUP BY p.id
-            ORDER BY cnt DESC, distinct_days DESC, p.is_named DESC, p.id ASC
+            ORDER BY p.is_named DESC, cnt DESC, distinct_days DESC, p.id ASC
             """.trimIndent(),
             null,
         ).use { c ->
@@ -794,10 +794,13 @@ class IndexDatabase private constructor(context: Context) :
         rawName: String,
         contactUri: String = "",
         relationship: String? = null,
-    ) {
+    ): Long {
         val clean = rawName.trim()
         val cleanRel = relationship?.trim()
+        val cleanContact = contactUri.trim()
         val db = writableDatabase
+        var duplicateTargetId: Long? = null
+
         db.beginTransaction()
         try {
             val cv = ContentValues().apply {
@@ -805,27 +808,210 @@ class IndexDatabase private constructor(context: Context) :
                     put("name", clean)
                     put("is_named", 1)
                 }
-                if (contactUri.isNotBlank()) put("contact_uri", contactUri)
+                if (cleanContact.isNotEmpty()) put("contact_uri", cleanContact)
                 if (cleanRel != null) put("relationship", cleanRel)
             }
             if (cv.size() > 0) {
                 db.update("people", cv, "id = ?", arrayOf(personId.toString()))
             }
 
+            // Check if another named person already shares this exact name or contact URI -> auto-merge
+            if (clean.isNotEmpty()) {
+                db.rawQuery(
+                    """
+                    SELECT id FROM people
+                    WHERE id != ? AND is_named = 1 AND LOWER(TRIM(name)) = LOWER(?)
+                    ORDER BY id ASC LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(personId.toString(), clean),
+                ).use { c ->
+                    if (c.moveToFirst()) duplicateTargetId = c.getLong(0)
+                }
+            }
+            if (duplicateTargetId == null && cleanContact.isNotEmpty()) {
+                db.rawQuery(
+                    """
+                    SELECT id FROM people
+                    WHERE id != ? AND contact_uri = ?
+                    ORDER BY is_named DESC, id ASC LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(personId.toString(), cleanContact),
+                ).use { c ->
+                    if (c.moveToFirst()) duplicateTargetId = c.getLong(0)
+                }
+            }
+
+            if (duplicateTargetId == null) {
+                val itemIds = mutableListOf<String>()
+                db.rawQuery(
+                    "SELECT item_id FROM photo_faces WHERE person_id = ?",
+                    arrayOf(personId.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) itemIds += c.getString(0)
+                }
+                for (itemId in itemIds) {
+                    refreshPhotoPeopleTags(db, itemId)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        val targetId = duplicateTargetId
+        return if (targetId != null) {
+            mergePeople(
+                sourcePersonId = personId,
+                targetPersonId = targetId,
+                preferredRelationship = cleanRel?.takeIf { it.isNotEmpty() },
+            )
+        } else {
+            personId
+        }
+    }
+
+    /**
+     * Merges [sourcePersonId] into [targetPersonId]:
+     * - Moves all photo_faces links (deduplicating group photos where both appeared)
+     * - Blends and L2-normalizes their ArcFace/MobileFaceNet descriptor centroids
+     * - Keeps the locked or highest-quality cover avatar, contact URI, and relationship
+     * - Deletes [sourcePersonId] and refreshes FTS4 people tags on all merged photos
+     * Returns the surviving [targetPersonId].
+     */
+    fun mergePeople(
+        sourcePersonId: Long,
+        targetPersonId: Long,
+        preferredRelationship: String? = null,
+    ): Long {
+        if (sourcePersonId == targetPersonId) return targetPersonId
+        val db = writableDatabase
+        var avatarToDelete: String? = null
+
+        db.beginTransaction()
+        try {
+            data class PersonRow(
+                val id: Long,
+                val name: String,
+                val isNamed: Boolean,
+                val avatarPath: String,
+                val contactUri: String,
+                val relationship: String,
+                val avatarScore: Float,
+                val avatarLocked: Boolean,
+                val descriptor: FloatArray?,
+                val photoCount: Int,
+            )
+
+            fun loadRow(id: Long): PersonRow? {
+                return db.rawQuery(
+                    """
+                    SELECT p.id, p.name, p.is_named, p.avatar_path, p.contact_uri,
+                           p.relationship, p.avatar_score, p.avatar_locked, p.descriptor,
+                           (SELECT COUNT(*) FROM photo_faces f WHERE f.person_id = p.id) AS cnt
+                    FROM people p WHERE p.id = ?
+                    """.trimIndent(),
+                    arrayOf(id.toString()),
+                ).use { c ->
+                    if (!c.moveToFirst()) return@use null
+                    PersonRow(
+                        id = c.getLong(0),
+                        name = c.getString(1).orEmpty(),
+                        isNamed = c.getInt(2) != 0,
+                        avatarPath = c.getString(3).orEmpty(),
+                        contactUri = c.getString(4).orEmpty(),
+                        relationship = c.getString(5).orEmpty(),
+                        avatarScore = c.getFloat(6),
+                        avatarLocked = c.getInt(7) != 0,
+                        descriptor = c.getBlob(8)?.let(::bytesToFloatArray),
+                        photoCount = c.getInt(9),
+                    )
+                }
+            }
+
+            val source = loadRow(sourcePersonId) ?: return targetPersonId
+            val target = loadRow(targetPersonId) ?: return sourcePersonId
+
+            // 1. Reassign all photo_faces links from source -> target without violating PRIMARY KEY(item_id, person_id)
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO photo_faces(item_id, person_id, confidence)
+                SELECT item_id, ?, confidence FROM photo_faces WHERE person_id = ?
+                """.trimIndent(),
+                arrayOf<Any>(targetPersonId, sourcePersonId),
+            )
+            db.delete("photo_faces", "person_id = ?", arrayOf(sourcePersonId.toString()))
+
+            // 2. Choose surviving metadata
+            val mergedName = when {
+                target.isNamed -> target.name
+                source.isNamed -> source.name
+                else -> target.name
+            }
+            val mergedIsNamed = target.isNamed || source.isNamed
+            val mergedContact = target.contactUri.ifBlank { source.contactUri }
+            val mergedRelationship = preferredRelationship?.takeIf { it.isNotBlank() }
+                ?: target.relationship.ifBlank { source.relationship }
+
+            val keepSourceAvatar = when {
+                target.avatarLocked -> false
+                source.avatarLocked && source.avatarPath.isNotBlank() -> true
+                target.avatarPath.isBlank() && source.avatarPath.isNotBlank() -> true
+                source.avatarPath.isNotBlank() && source.avatarScore > target.avatarScore -> true
+                else -> false
+            }
+            val mergedAvatarPath = if (keepSourceAvatar) source.avatarPath else target.avatarPath
+            val mergedAvatarScore = if (keepSourceAvatar) source.avatarScore else target.avatarScore
+            val mergedAvatarLocked = target.avatarLocked || source.avatarLocked
+
+            val discardedAvatar = if (keepSourceAvatar) target.avatarPath else source.avatarPath
+            if (discardedAvatar.isNotBlank() && discardedAvatar != mergedAvatarPath) {
+                avatarToDelete = discardedAvatar
+            }
+
+            val mergedDescriptor = blendDescriptors(
+                target.descriptor,
+                target.photoCount,
+                source.descriptor,
+                source.photoCount,
+            )
+
+            // 3. Update target and remove source
+            val upd = ContentValues().apply {
+                put("name", mergedName)
+                put("is_named", if (mergedIsNamed) 1 else 0)
+                put("avatar_path", mergedAvatarPath)
+                put("contact_uri", mergedContact)
+                put("relationship", mergedRelationship)
+                put("avatar_score", mergedAvatarScore)
+                put("avatar_locked", if (mergedAvatarLocked) 1 else 0)
+                if (mergedDescriptor != null) {
+                    put("descriptor", floatArrayToBytes(mergedDescriptor))
+                }
+            }
+            db.update("people", upd, "id = ?", arrayOf(targetPersonId.toString()))
+            db.delete("people", "id = ?", arrayOf(sourcePersonId.toString()))
+
+            // 4. Refresh FTS4 people tags for every photo now belonging to targetPersonId
             val itemIds = mutableListOf<String>()
             db.rawQuery(
                 "SELECT item_id FROM photo_faces WHERE person_id = ?",
-                arrayOf(personId.toString()),
+                arrayOf(targetPersonId.toString()),
             ).use { c ->
                 while (c.moveToNext()) itemIds += c.getString(0)
             }
             for (itemId in itemIds) {
                 refreshPhotoPeopleTags(db, itemId)
             }
+
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+
+        avatarToDelete?.let { path ->
+            runCatching { java.io.File(path).delete() }
+        }
+        return targetPersonId
     }
 
     fun unlinkPhotoFace(itemId: String, personId: Long) {
@@ -1073,6 +1259,33 @@ class IndexDatabase private constructor(context: Context) :
             }
             val denom = sqrt(normA) * sqrt(normB)
             return if (denom > 0.0) dot / denom else 0.0
+        }
+
+        fun blendDescriptors(
+            vecA: FloatArray?,
+            countA: Int,
+            vecB: FloatArray?,
+            countB: Int,
+        ): FloatArray? {
+            if (vecA == null || vecA.isEmpty()) return vecB
+            if (vecB == null || vecB.isEmpty()) return vecA
+            if (vecA.size != vecB.size) {
+                return if (vecA.size >= vecB.size) vecA else vecB
+            }
+            val wA = countA.coerceAtLeast(1).toFloat()
+            val wB = countB.coerceAtLeast(1).toFloat()
+            val out = FloatArray(vecA.size)
+            var sumSq = 0.0
+            for (i in out.indices) {
+                val v = (vecA[i] * wA) + (vecB[i] * wB)
+                out[i] = v
+                sumSq += v.toDouble() * v.toDouble()
+            }
+            val norm = sqrt(sumSq).toFloat()
+            if (norm > 1e-6f) {
+                for (i in out.indices) out[i] /= norm
+            }
+            return out
         }
 
         fun buildFtsQuery(raw: String): String {

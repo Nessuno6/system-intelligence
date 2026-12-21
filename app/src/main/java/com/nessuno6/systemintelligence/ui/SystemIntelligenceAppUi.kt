@@ -221,11 +221,13 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 person = person,
                 linkedPhotos = state.inspectingPersonPhotos,
                 candidatePhotos = state.candidatePhotosToAdd,
+                otherPeople = state.people.filter { it.id != person.id },
                 onDismiss = { viewModel.closePersonGallery() },
                 onOpenPhoto = { hit -> viewModel.openIndexedItem(hit) },
                 onRemovePhoto = { itemId -> viewModel.removePhotoFromPerson(itemId, person.id) },
                 onAddPhoto = { itemId -> viewModel.addPhotoToPerson(itemId, person.id) },
                 onSetCoverPhoto = { photoUri -> viewModel.setPersonCoverPhoto(person.id, photoUri) },
+                onMergeWithPerson = { otherId -> viewModel.mergePeople(sourcePersonId = otherId, targetPersonId = person.id) },
             )
         }
 
@@ -1357,7 +1359,7 @@ private fun RenameAndLinkPersonDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "${person.photoCount} item(s) across ${person.distinctDays} day(s).",
+                    text = "${person.photoCount} item(s) across ${person.distinctDays} day(s). Using the same name or contact as another person merges their photos.",
                     style = OneUi.type.listSecondary,
                     color = c.onSurfaceVariant,
                 )

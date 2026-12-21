@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +50,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -58,6 +62,7 @@ import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiCapsuleButton
 import com.nessuno6.systemintelligence.oneui.OneUiChip
 import com.nessuno6.systemintelligence.oneui.OneUiShapes
+import com.nessuno6.systemintelligence.oneui.OneUiTextButton
 import com.nessuno6.systemintelligence.oneui.RecoilKind
 import com.nessuno6.systemintelligence.oneui.recoilClickable
 import kotlinx.coroutines.Dispatchers
@@ -69,15 +74,18 @@ fun PersonPhotosDialog(
     person: PersonCluster,
     linkedPhotos: List<IndexedItem>,
     candidatePhotos: List<IndexedItem>,
+    otherPeople: List<PersonCluster>,
     onDismiss: () -> Unit,
     onOpenPhoto: (SearchHit) -> Unit,
     onRemovePhoto: (itemId: String) -> Unit,
     onAddPhoto: (itemId: String) -> Unit,
     onSetCoverPhoto: (photoUri: String) -> Unit,
+    onMergeWithPerson: (otherPersonId: Long) -> Unit,
 ) {
     val c = OneUi.colors
-    // 0 = Matched Photos (remove), 1 = Choose Cover Pic, 2 = Add Photos
+    // 0 = Matched Photos (remove), 1 = Choose Cover Pic, 2 = Add Photos, 3 = Merge Same Person
     var mode by remember { mutableStateOf(0) }
+    var pendingMergePerson by remember { mutableStateOf<PersonCluster?>(null) }
     val avatarBmp = remember(person.id, person.avatarPath) {
         runCatching {
             val f = File(person.avatarPath)
@@ -152,10 +160,11 @@ fun PersonPhotosDialog(
                 }
             }
 
-            // Mode switcher chips: Linked Photos | Cover Pic | + Add Photos
+            // Mode switcher chips: Photos | Change Cover | + Add | Merge
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 14.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -175,12 +184,20 @@ fun PersonPhotosDialog(
                     selected = mode == 2,
                     onClick = { mode = 2 },
                 )
+                if (otherPeople.isNotEmpty()) {
+                    OneUiChip(
+                        text = "Merge",
+                        selected = mode == 3,
+                        onClick = { mode = 3 },
+                    )
+                }
             }
 
             Text(
                 text = when (mode) {
                     1 -> "Tap any photo below to set it as ${person.name}'s high-res cover picture."
                     2 -> "Tap any Gallery photo below to add it to ${person.name}."
+                    3 -> "Tap another person who is the same as ${person.name} to merge all their photos together."
                     else -> "Tap a photo to view it, or tap × to remove wrong matches."
                 },
                 style = OneUi.type.caption,
@@ -188,64 +205,187 @@ fun PersonPhotosDialog(
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
             )
 
-            val displayList = if (mode == 2) candidatePhotos else linkedPhotos
-            if (displayList.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (mode == 3) {
+                if (otherPeople.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
-                            text = if (mode == 2) "No other indexed photos available" else "No photos linked to ${person.name}",
+                            text = "No other people to merge with.",
                             style = OneUi.type.body,
                             color = c.onSurfaceVariant,
                         )
-                        if (mode != 2 && candidatePhotos.isNotEmpty()) {
-                            Spacer(Modifier.height(12.dp))
-                            OneUiCapsuleButton("Add Photos") { mode = 2 }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 104.dp),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentPadding = PaddingValues(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(otherPeople, key = { it.id }) { other ->
+                            MergeCandidateTile(
+                                person = other,
+                                onClick = { pendingMergePerson = other },
+                            )
                         }
                     }
                 }
             } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 112.dp),
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(displayList, key = { it.id }) { photo ->
-                        PersonPhotoTile(
-                            photo = photo,
-                            mode = mode,
-                            onTapPhoto = {
-                                when (mode) {
-                                    1 -> {
-                                        onSetCoverPhoto(photo.uri)
-                                        mode = 0
+                val displayList = if (mode == 2) candidatePhotos else linkedPhotos
+                if (displayList.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = if (mode == 2) "No other indexed photos available" else "No photos linked to ${person.name}",
+                                style = OneUi.type.body,
+                                color = c.onSurfaceVariant,
+                            )
+                            if (mode != 2 && candidatePhotos.isNotEmpty()) {
+                                Spacer(Modifier.height(12.dp))
+                                OneUiCapsuleButton("Add Photos") { mode = 2 }
+                            }
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 112.dp),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(displayList, key = { it.id }) { photo ->
+                            PersonPhotoTile(
+                                photo = photo,
+                                mode = mode,
+                                onTapPhoto = {
+                                    when (mode) {
+                                        1 -> {
+                                            onSetCoverPhoto(photo.uri)
+                                            mode = 0
+                                        }
+                                        2 -> onAddPhoto(photo.id)
+                                        else -> onOpenPhoto(SearchHit(photo, 1.0, "face"))
                                     }
-                                    2 -> onAddPhoto(photo.id)
-                                    else -> onOpenPhoto(SearchHit(photo, 1.0, "face"))
-                                }
-                            },
-                            onActionBadge = {
-                                when (mode) {
-                                    1 -> {
-                                        onSetCoverPhoto(photo.uri)
-                                        mode = 0
+                                },
+                                onActionBadge = {
+                                    when (mode) {
+                                        1 -> {
+                                            onSetCoverPhoto(photo.uri)
+                                            mode = 0
+                                        }
+                                        2 -> onAddPhoto(photo.id)
+                                        else -> onRemovePhoto(photo.id)
                                     }
-                                    2 -> onAddPhoto(photo.id)
-                                    else -> onRemovePhoto(photo.id)
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    pendingMergePerson?.let { other ->
+        AlertDialog(
+            onDismissRequest = { pendingMergePerson = null },
+            containerColor = c.surface,
+            shape = OneUiShapes.Panel,
+            title = {
+                Text("Merge people?", style = OneUi.type.sectionHeader, color = c.onSurface)
+            },
+            text = {
+                Text(
+                    text = "Combine ${other.name} (${other.photoCount} item(s)) into ${person.name}? All their photos and videos will be merged into one person.",
+                    style = OneUi.type.body,
+                    color = c.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                OneUiTextButton("Merge") {
+                    onMergeWithPerson(other.id)
+                    pendingMergePerson = null
+                    mode = 0
+                }
+            },
+            dismissButton = {
+                OneUiTextButton("Cancel") { pendingMergePerson = null }
+            },
+        )
+    }
+}
+
+@Composable
+private fun MergeCandidateTile(
+    person: PersonCluster,
+    onClick: () -> Unit,
+) {
+    val c = OneUi.colors
+    val bmp = remember(person.id, person.avatarPath) {
+        runCatching {
+            val f = File(person.avatarPath)
+            if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+        }.getOrNull()
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(OneUiShapes.TileSmall)
+            .background(c.surface)
+            .recoilClickable(RecoilKind.Card, OneUiShapes.TileSmall, onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .clip(CircleShape)
+                .background(c.surfaceContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = person.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(Icons.Rounded.Face, null, tint = c.onSurfaceVariant, modifier = Modifier.size(30.dp)) // ONEUI-FALLBACK
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = person.name,
+            style = OneUi.type.listSecondary,
+            color = if (person.isNamed) c.onSurface else c.accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = listOfNotNull(
+                person.relationship.takeIf { it.isNotBlank() },
+                "${person.photoCount} photo(s)",
+            ).joinToString(" • "),
+            style = OneUi.type.navLabel,
+            color = c.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

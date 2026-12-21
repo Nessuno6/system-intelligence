@@ -281,7 +281,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     fun removePhotoFromPerson(itemId: String, personId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             db.unlinkPhotoFace(itemId, personId)
-            val people = db.getPeople()
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
             val updatedPerson = people.firstOrNull { it.id == personId }
             val linked = db.getPhotosForPerson(personId, limit = 200)
             val linkedIds = linked.mapTo(HashSet()) { it.id }
@@ -300,7 +300,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     fun addPhotoToPerson(itemId: String, personId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             db.addPhotoToPerson(itemId, personId)
-            val people = db.getPeople()
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
             val updatedPerson = people.firstOrNull { it.id == personId }
             val linked = db.getPhotosForPerson(personId, limit = 200)
             val linkedIds = linked.mapTo(HashSet()) { it.id }
@@ -327,6 +327,27 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun mergePeople(sourcePersonId: Long, targetPersonId: Long) {
+        if (sourcePersonId == targetPersonId) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val survivingId = db.mergePeople(sourcePersonId, targetPersonId)
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
+            val updatedPerson = people.firstOrNull { it.id == survivingId }
+            val linked = db.getPhotosForPerson(survivingId, limit = 200)
+            val linkedIds = linked.mapTo(HashSet()) { it.id }
+            val recentAll = db.queryRecent(IndexedType.PHOTO, limit = 160).filter { it.id !in linkedIds }
+            _state.update {
+                it.copy(
+                    people = people,
+                    inspectingPerson = updatedPerson,
+                    inspectingPersonPhotos = linked,
+                    candidatePhotosToAdd = recentAll,
+                )
+            }
+            refreshAll()
+        }
+    }
+
     fun renamePerson(
         personId: Long,
         newName: String,
@@ -334,12 +355,25 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         relationship: String? = null,
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            db.renamePerson(personId, newName, contactUri, relationship)
+            val survivingId = db.renamePerson(personId, newName, contactUri, relationship)
             val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
-            val updatedInspecting = _state.value.inspectingPerson?.let { cur ->
-                if (cur.id == personId) people.firstOrNull { it.id == personId } else cur
+            val curInspecting = _state.value.inspectingPerson
+            if (curInspecting != null && (curInspecting.id == personId || curInspecting.id == survivingId)) {
+                val updatedPerson = people.firstOrNull { it.id == survivingId }
+                val linked = db.getPhotosForPerson(survivingId, limit = 200)
+                val linkedIds = linked.mapTo(HashSet()) { it.id }
+                val recentAll = db.queryRecent(IndexedType.PHOTO, limit = 160).filter { it.id !in linkedIds }
+                _state.update {
+                    it.copy(
+                        people = people,
+                        inspectingPerson = updatedPerson,
+                        inspectingPersonPhotos = linked,
+                        candidatePhotosToAdd = recentAll,
+                    )
+                }
+            } else {
+                _state.update { it.copy(people = people) }
             }
-            _state.update { it.copy(people = people, inspectingPerson = updatedInspecting) }
             refreshAll()
         }
     }
