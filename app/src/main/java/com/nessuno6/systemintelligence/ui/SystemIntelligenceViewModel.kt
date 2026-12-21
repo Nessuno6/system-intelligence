@@ -76,6 +76,9 @@ data class MainUiState(
     val people: List<PersonCluster> = emptyList(),
     val contacts: List<IndexedItem> = emptyList(),
     val selectedPersonId: Long? = null,
+    val inspectingPerson: PersonCluster? = null,
+    val inspectingPersonPhotos: List<IndexedItem> = emptyList(),
+    val candidatePhotosToAdd: List<IndexedItem> = emptyList(),
     val searchQuery: String = "",
     val searchTypeFilter: IndexedType? = null,
     val searchResults: List<SearchHit> = emptyList(),
@@ -192,9 +195,78 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openPersonGallery(person: PersonCluster) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val linked = db.getPhotosForPerson(person.id, limit = 200)
+            val linkedIds = linked.mapTo(HashSet()) { it.id }
+            val recentAll = db.queryRecent(IndexedType.PHOTO, limit = 160)
+                .filter { it.id !in linkedIds }
+            _state.update {
+                it.copy(
+                    inspectingPerson = person,
+                    inspectingPersonPhotos = linked,
+                    candidatePhotosToAdd = recentAll,
+                )
+            }
+        }
+    }
+
+    fun closePersonGallery() {
+        _state.update {
+            it.copy(
+                inspectingPerson = null,
+                inspectingPersonPhotos = emptyList(),
+                candidatePhotosToAdd = emptyList(),
+            )
+        }
+    }
+
+    fun removePhotoFromPerson(itemId: String, personId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.unlinkPhotoFace(itemId, personId)
+            val people = db.getPeople()
+            val updatedPerson = people.firstOrNull { it.id == personId }
+            val linked = db.getPhotosForPerson(personId, limit = 200)
+            val linkedIds = linked.mapTo(HashSet()) { it.id }
+            val recentAll = db.queryRecent(IndexedType.PHOTO, limit = 160).filter { it.id !in linkedIds }
+            _state.update {
+                it.copy(
+                    people = people,
+                    inspectingPerson = updatedPerson,
+                    inspectingPersonPhotos = linked,
+                    candidatePhotosToAdd = recentAll,
+                )
+            }
+        }
+    }
+
+    fun addPhotoToPerson(itemId: String, personId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addPhotoToPerson(itemId, personId)
+            val people = db.getPeople()
+            val updatedPerson = people.firstOrNull { it.id == personId }
+            val linked = db.getPhotosForPerson(personId, limit = 200)
+            val linkedIds = linked.mapTo(HashSet()) { it.id }
+            val recentAll = db.queryRecent(IndexedType.PHOTO, limit = 160).filter { it.id !in linkedIds }
+            _state.update {
+                it.copy(
+                    people = people,
+                    inspectingPerson = updatedPerson,
+                    inspectingPersonPhotos = linked,
+                    candidatePhotosToAdd = recentAll,
+                )
+            }
+        }
+    }
+
     fun renamePerson(personId: Long, newName: String, contactUri: String = "") {
         viewModelScope.launch(Dispatchers.IO) {
             db.renamePerson(personId, newName, contactUri)
+            val people = db.getPeople()
+            val updatedInspecting = _state.value.inspectingPerson?.let { cur ->
+                if (cur.id == personId) people.firstOrNull { it.id == personId } else cur
+            }
+            _state.update { it.copy(people = people, inspectingPerson = updatedInspecting) }
             refreshAll()
         }
     }

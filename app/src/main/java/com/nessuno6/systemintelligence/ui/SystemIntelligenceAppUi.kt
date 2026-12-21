@@ -201,6 +201,18 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 },
             )
         }
+
+        state.inspectingPerson?.let { person ->
+            PersonPhotosDialog(
+                person = person,
+                linkedPhotos = state.inspectingPersonPhotos,
+                candidatePhotos = state.candidatePhotosToAdd,
+                onDismiss = { viewModel.closePersonGallery() },
+                onOpenPhoto = { hit -> viewModel.openIndexedItem(hit) },
+                onRemovePhoto = { itemId -> viewModel.removePhotoFromPerson(itemId, person.id) },
+                onAddPhoto = { itemId -> viewModel.addPhotoToPerson(itemId, person.id) },
+            )
+        }
     }
 }
 
@@ -405,7 +417,7 @@ private fun OverviewTab(
                 people = state.people,
                 contacts = state.contacts,
                 selectedPersonId = state.selectedPersonId,
-                onSelectPerson = { viewModel.selectPersonForSearch(it) },
+                onSelectPerson = { viewModel.openPersonGallery(it) },
                 onRenamePerson = { id, name, contactUri -> viewModel.renamePerson(id, name, contactUri) },
             )
         }
@@ -536,7 +548,7 @@ private fun SearchTab(
                         people = state.people,
                         contacts = state.contacts,
                         selectedPersonId = state.selectedPersonId,
-                        onSelectPerson = { viewModel.selectPersonForSearch(it) },
+                        onSelectPerson = { viewModel.openPersonGallery(it) },
                         onRenamePerson = { id, name, contactUri -> viewModel.renamePerson(id, name, contactUri) },
                     )
                     Spacer(Modifier.height(10.dp))
@@ -1069,12 +1081,7 @@ private fun PeopleStripCard(
                             .width(74.dp)
                             .clip(OneUiShapes.TileSmall)
                             .recoilClickable(RecoilKind.Button, OneUiShapes.TileSmall) {
-                                if (!person.isNamed) {
-                                    renamingPerson = person
-                                    draftName = ""
-                                } else {
-                                    onSelectPerson(person)
-                                }
+                                onSelectPerson(person)
                             }
                             .padding(vertical = 4.dp),
                     ) {

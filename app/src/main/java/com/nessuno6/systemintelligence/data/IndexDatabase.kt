@@ -699,7 +699,6 @@ class IndexDatabase private constructor(context: Context) :
             }
             db.update("people", cv, "id = ?", arrayOf(personId.toString()))
 
-            // Refresh tags + FTS index on every photo linked to this person so searching their name works immediately
             val itemIds = mutableListOf<String>()
             db.rawQuery(
                 "SELECT item_id FROM photo_faces WHERE person_id = ?",
@@ -707,51 +706,87 @@ class IndexDatabase private constructor(context: Context) :
             ).use { c ->
                 while (c.moveToNext()) itemIds += c.getString(0)
             }
-
             for (itemId in itemIds) {
-                val names = mutableListOf<String>()
-                db.rawQuery(
-                    """
-                    SELECT p.name FROM people p
-                    JOIN photo_faces f ON f.person_id = p.id
-                    WHERE f.item_id = ? AND p.is_named = 1
-                    """.trimIndent(),
-                    arrayOf(itemId),
-                ).use { c ->
-                    while (c.moveToNext()) names += c.getString(0)
-                }
-                db.rawQuery(
-                    "SELECT title, subtitle, body_text, tags FROM indexed_items WHERE id = ?",
-                    arrayOf(itemId),
-                ).use { c ->
-                    if (c.moveToFirst()) {
-                        val title = c.getString(0)
-                        val subtitle = c.getString(1)
-                        val body = c.getString(2)
-                        val existingTags = c.getString(3)
-                        val baseTags = existingTags.substringBefore(" | people:").trim()
-                        val updatedTags = if (names.isNotEmpty()) {
-                            "$baseTags | people: ${names.joinToString(", ")}"
-                        } else {
-                            baseTags
-                        }
-                        val upd = ContentValues().apply { put("tags", updatedTags) }
-                        db.update("indexed_items", upd, "id = ?", arrayOf(itemId))
-                        db.delete("indexed_items_fts", "item_id = ?", arrayOf(itemId))
-                        val fts = ContentValues().apply {
-                            put("item_id", itemId)
-                            put("title", title)
-                            put("subtitle", subtitle)
-                            put("body_text", body)
-                            put("tags", updatedTags)
-                        }
-                        db.insert("indexed_items_fts", null, fts)
-                    }
-                }
+                refreshPhotoPeopleTags(db, itemId)
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+    }
+
+    fun unlinkPhotoFace(itemId: String, personId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(
+                "photo_faces",
+                "item_id = ? AND person_id = ?",
+                arrayOf(itemId, personId.toString()),
+            )
+            refreshPhotoPeopleTags(db, itemId)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun addPhotoToPerson(itemId: String, personId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("item_id", itemId)
+                put("person_id", personId)
+                put("confidence", 1.0f)
+            }
+            db.insertWithOnConflict("photo_faces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            refreshPhotoPeopleTags(db, itemId)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun refreshPhotoPeopleTags(db: SQLiteDatabase, itemId: String) {
+        val names = mutableListOf<String>()
+        db.rawQuery(
+            """
+            SELECT p.name FROM people p
+            JOIN photo_faces f ON f.person_id = p.id
+            WHERE f.item_id = ? AND p.is_named = 1
+            """.trimIndent(),
+            arrayOf(itemId),
+        ).use { c ->
+            while (c.moveToNext()) names += c.getString(0)
+        }
+        db.rawQuery(
+            "SELECT title, subtitle, body_text, tags FROM indexed_items WHERE id = ?",
+            arrayOf(itemId),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val title = c.getString(0)
+                val subtitle = c.getString(1)
+                val body = c.getString(2)
+                val existingTags = c.getString(3)
+                val baseTags = existingTags.substringBefore(" | people:").trim()
+                val updatedTags = if (names.isNotEmpty()) {
+                    "$baseTags | people: ${names.joinToString(", ")}"
+                } else {
+                    baseTags
+                }
+                val upd = ContentValues().apply { put("tags", updatedTags) }
+                db.update("indexed_items", upd, "id = ?", arrayOf(itemId))
+                db.delete("indexed_items_fts", "item_id = ?", arrayOf(itemId))
+                val fts = ContentValues().apply {
+                    put("item_id", itemId)
+                    put("title", title)
+                    put("subtitle", subtitle)
+                    put("body_text", body)
+                    put("tags", updatedTags)
+                }
+                db.insert("indexed_items_fts", null, fts)
+            }
         }
     }
 

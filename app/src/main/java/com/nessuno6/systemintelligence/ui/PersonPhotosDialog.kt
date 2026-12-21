@@ -1,0 +1,303 @@
+package com.nessuno6.systemintelligence.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.nessuno6.systemintelligence.data.IndexedItem
+import com.nessuno6.systemintelligence.data.PersonCluster
+import com.nessuno6.systemintelligence.data.SearchHit
+import com.nessuno6.systemintelligence.oneui.OneUi
+import com.nessuno6.systemintelligence.oneui.OneUiCapsuleButton
+import com.nessuno6.systemintelligence.oneui.OneUiChip
+import com.nessuno6.systemintelligence.oneui.OneUiShapes
+import com.nessuno6.systemintelligence.oneui.RecoilKind
+import com.nessuno6.systemintelligence.oneui.recoilClickable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Composable
+fun PersonPhotosDialog(
+    person: PersonCluster,
+    linkedPhotos: List<IndexedItem>,
+    candidatePhotos: List<IndexedItem>,
+    onDismiss: () -> Unit,
+    onOpenPhoto: (SearchHit) -> Unit,
+    onRemovePhoto: (itemId: String) -> Unit,
+    onAddPhoto: (itemId: String) -> Unit,
+) {
+    val c = OneUi.colors
+    var addingMode by remember { mutableStateOf(false) }
+    val avatarBmp = remember(person.id, person.avatarPath) {
+        runCatching {
+            val f = File(person.avatarPath)
+            if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+        }.getOrNull()
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(c.background)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            // Top Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(c.surfaceContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (avatarBmp != null) {
+                        Image(
+                            bitmap = avatarBmp,
+                            contentDescription = person.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(Icons.Rounded.Face, null, tint = c.onSurfaceVariant, modifier = Modifier.size(26.dp)) // ONEUI-FALLBACK
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = person.name,
+                        style = OneUi.type.toolbarTitle,
+                        color = c.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${linkedPhotos.size} photo(s) linked" +
+                            if (person.contactUri.isNotBlank()) " • Linked Contact" else "",
+                        style = OneUi.type.listSecondary,
+                        color = c.onSurfaceVariant,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(c.surfaceContainer)
+                        .recoilClickable(RecoilKind.Button, CircleShape, onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.Close, "Close", tint = c.onSurface, modifier = Modifier.size(22.dp)) // ONEUI-FALLBACK
+                }
+            }
+
+            // Mode switcher chips: Linked Photos (with Remove) vs Add Photos
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OneUiChip(
+                    text = "Matched Photos (${linkedPhotos.size})",
+                    selected = !addingMode,
+                    onClick = { addingMode = false },
+                )
+                OneUiChip(
+                    text = "+ Add Photos",
+                    selected = addingMode,
+                    onClick = { addingMode = true },
+                )
+            }
+
+            Text(
+                text = if (addingMode) {
+                    "Tap any Gallery photo below to add it to ${person.name}."
+                } else {
+                    "Tap a photo to view it, or tap × to remove wrong matches."
+                },
+                style = OneUi.type.caption,
+                color = c.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+            )
+
+            val displayList = if (addingMode) candidatePhotos else linkedPhotos
+            if (displayList.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = if (addingMode) "No other indexed photos available" else "No photos linked to ${person.name}",
+                            style = OneUi.type.body,
+                            color = c.onSurfaceVariant,
+                        )
+                        if (!addingMode && candidatePhotos.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            OneUiCapsuleButton("Add Photos") { addingMode = true }
+                        }
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 112.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(displayList, key = { it.id }) { photo ->
+                        PersonPhotoTile(
+                            photo = photo,
+                            isAddMode = addingMode,
+                            onTapPhoto = {
+                                if (addingMode) {
+                                    onAddPhoto(photo.id)
+                                } else {
+                                    onOpenPhoto(SearchHit(photo, 1.0, "face"))
+                                }
+                            },
+                            onActionBadge = {
+                                if (addingMode) onAddPhoto(photo.id) else onRemovePhoto(photo.id)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PersonPhotoTile(
+    photo: IndexedItem,
+    isAddMode: Boolean,
+    onTapPhoto: () -> Unit,
+    onActionBadge: () -> Unit,
+) {
+    val c = OneUi.colors
+    val context = LocalContext.current
+    var thumb by remember(photo.uri) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(photo.uri) {
+        thumb = loadThumbBitmap(context, photo.uri, 256)?.asImageBitmap()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(OneUiShapes.Thumb)
+            .background(c.surfaceContainer)
+            .recoilClickable(RecoilKind.Card, OneUiShapes.Thumb, onClick = onTapPhoto),
+    ) {
+        val img = thumb
+        if (img != null) {
+            Image(
+                bitmap = img,
+                contentDescription = photo.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(
+                Icons.Rounded.PhotoLibrary, // ONEUI-FALLBACK
+                contentDescription = null,
+                tint = c.onSurfaceVariant,
+                modifier = Modifier.size(28.dp).align(Alignment.Center),
+            )
+        }
+
+        // Top-end Remove (×) or Add (+) pill badge
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp)
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(if (isAddMode) c.accent else Color(0xCC17171A))
+                .recoilClickable(RecoilKind.Button, CircleShape, onClick = onActionBadge),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (isAddMode) Icons.Rounded.Add else Icons.Rounded.Close, // ONEUI-FALLBACK
+                contentDescription = if (isAddMode) "Add photo" else "Remove photo",
+                tint = Color.White,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+private suspend fun loadThumbBitmap(context: Context, uriStr: String, maxPx: Int): Bitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(uriStr)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        }.getOrNull()
+    }
