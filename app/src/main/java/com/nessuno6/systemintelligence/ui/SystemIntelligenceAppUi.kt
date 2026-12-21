@@ -144,6 +144,11 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
             iconMotion = OneUiNavIconMotion.Pop,
         ),
         OneUiNavItem(
+            label = "People",
+            icon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
+            iconMotion = OneUiNavIconMotion.Ring,
+        ),
+        OneUiNavItem(
             label = "Search",
             icon = rememberVectorPainter(Icons.Rounded.Search), // ONEUI-FALLBACK
             iconMotion = OneUiNavIconMotion.Tilt,
@@ -151,7 +156,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
         OneUiNavItem(
             label = "Privacy",
             icon = rememberVectorPainter(Icons.Rounded.Security), // ONEUI-FALLBACK
-            iconMotion = OneUiNavIconMotion.Ring,
+            iconMotion = OneUiNavIconMotion.DirectionalNudge,
         ),
         OneUiNavItem(
             label = "Settings",
@@ -202,6 +207,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                     selectedIndex = selectedTab,
                     onSelect = { selectedTab = it },
                     hazeState = hazeState,
+                    itemWidth = 66.dp,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
@@ -292,8 +298,9 @@ private fun TabContent(
     }
     when (selectedTab) {
         0 -> HomeTab(state, viewModel, hazeState, spacerBar)
-        1 -> SearchTab(state, viewModel, hazeState, hasFloatingBottomBar)
-        2 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
+        1 -> PeopleTab(state, viewModel, hazeState, spacerBar)
+        2 -> SearchTab(state, viewModel, hazeState, hasFloatingBottomBar)
+        3 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
         else -> SettingsTab(state, viewModel, hazeState, spacerBar, onOpenDeveloperOptions)
     }
 }
@@ -564,6 +571,209 @@ private fun HomeTab(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PeopleTab(
+    state: MainUiState,
+    viewModel: SystemIntelligenceViewModel,
+    hazeState: HazeState,
+    bottomBar: (@Composable (Modifier) -> Unit)?,
+) {
+    val c = OneUi.colors
+    var renamingPerson by remember { mutableStateOf<PersonCluster?>(null) }
+    var draftName by remember { mutableStateOf("") }
+
+    OneUiHeroScaffold(
+        title = "People",
+        subtitle = if (state.people.isNotEmpty()) {
+            "${state.people.size} recurring people in your photos & videos"
+        } else {
+            "Faces appearing across multiple days"
+        },
+        actions = listOf(
+            OneUiAction(
+                icon = rememberVectorPainter(Icons.Rounded.Refresh), // ONEUI-FALLBACK
+                label = "Refresh",
+                onClick = { viewModel.refreshAll() },
+            ),
+        ),
+        upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
+        hazeState = hazeState,
+        bottomBar = bottomBar,
+    ) {
+        if (state.people.isEmpty()) {
+            item {
+                OneUiCardGroup {
+                    OneUiListRow(
+                        title = "No recurring people yet",
+                        summary = "People who appear in photos or videos across at least 2 different days will show up here automatically.",
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
+                        leadingCircleColor = c.accent,
+                        showDivider = false,
+                    )
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        OneUiCapsuleButton(
+                            text = if (state.progress.isRunning) "Scanning..." else "Scan Photos & Videos",
+                            enabled = !state.progress.isRunning,
+                            onClick = { viewModel.triggerManualIndex("photos") },
+                        )
+                    }
+                }
+            }
+        } else {
+            val rows = state.people.chunked(3)
+            items(rows.size) { rowIdx ->
+                val rowPeople = rows[rowIdx]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rowPeople.forEach { person ->
+                        val bmp = remember(person.id, person.avatarPath) {
+                            runCatching {
+                                val f = File(person.avatarPath)
+                                if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+                            }.getOrNull()
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(OneUiShapes.Card)
+                                .background(c.surface)
+                                .recoilClickable(RecoilKind.Card, OneUiShapes.Card) {
+                                    viewModel.openPersonGallery(person)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 14.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(CircleShape)
+                                    .background(c.surfaceContainer),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = person.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.Face, null, tint = c.onSurfaceVariant, modifier = Modifier.size(34.dp)) // ONEUI-FALLBACK
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = person.name,
+                                style = OneUi.type.body,
+                                color = if (person.isNamed) c.onSurface else c.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = "${person.photoCount} items",
+                                style = OneUi.type.caption,
+                                color = c.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(c.surfaceContainer)
+                                    .recoilClickable(RecoilKind.Button, CircleShape) {
+                                        renamingPerson = person
+                                        draftName = if (person.isNamed) person.name else ""
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (person.contactUri.isNotBlank()) "Linked" else "Name",
+                                    style = OneUi.type.navLabel,
+                                    color = if (person.contactUri.isNotBlank()) c.positive else c.onSurface,
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Icon(Icons.Rounded.Edit, null, tint = c.onSurfaceVariant, modifier = Modifier.size(11.dp)) // ONEUI-FALLBACK
+                            }
+                        }
+                    }
+                    repeat(3 - rowPeople.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+
+    renamingPerson?.let { person ->
+        val filteredContacts = remember(draftName, state.contacts) {
+            val q = draftName.trim()
+            if (q.isEmpty()) state.contacts.take(12)
+            else state.contacts.filter { it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true) }.take(12)
+        }
+        AlertDialog(
+            onDismissRequest = { renamingPerson = null },
+            containerColor = c.surface,
+            shape = OneUiShapes.Panel,
+            title = {
+                Text("Name or link contact", style = OneUi.type.sectionHeader, color = c.onSurface)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${person.photoCount} item(s) across ${person.distinctDays} day(s).",
+                        style = OneUi.type.listSecondary,
+                        color = c.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        singleLine = true,
+                        placeholder = { Text("Type name or search contacts...") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (filteredContacts.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp),
+                        ) {
+                            items(filteredContacts, key = { it.id }) { contact ->
+                                OneUiListRow(
+                                    title = contact.title,
+                                    summary = contact.subtitle.takeIf { it.isNotBlank() },
+                                    showDivider = true,
+                                    onClick = {
+                                        viewModel.renamePerson(person.id, contact.title, contact.uri)
+                                        renamingPerson = null
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                OneUiTextButton("Save") {
+                    if (draftName.isNotBlank()) {
+                        viewModel.renamePerson(person.id, draftName, "")
+                    }
+                    renamingPerson = null
+                }
+            },
+            dismissButton = {
+                OneUiTextButton("Cancel") { renamingPerson = null }
+            },
+        )
     }
 }
 
@@ -1249,12 +1459,16 @@ private fun SearchResultRow(
                         IndexedType.NOTIFICATION -> Icons.Rounded.Notifications // ONEUI-FALLBACK
                         IndexedType.CONTACT -> Icons.Rounded.Face // ONEUI-FALLBACK
                     }
-                    val tint = if (item.type == IndexedType.PHOTO || item.type == IndexedType.VIDEO || item.type == IndexedType.APP) {
-                        c.onSurfaceVariant
-                    } else {
-                        Color.White
-                    }
-                    Icon(fallbackIcon, null, tint = tint, modifier = Modifier.size(20.dp))
+                    Icon(
+                        fallbackIcon,
+                        null,
+                        tint = if (item.type == IndexedType.PHOTO || item.type == IndexedType.VIDEO || item.type == IndexedType.APP) {
+                            c.onSurfaceVariant
+                        } else {
+                            Color.White
+                        },
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
             Spacer(Modifier.width(14.dp))
