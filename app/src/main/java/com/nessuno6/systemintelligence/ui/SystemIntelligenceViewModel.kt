@@ -374,6 +374,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     candidatePhotosToAdd = if (closeInspecting) emptyList() else cur.candidatePhotosToAdd,
                 )
             }
+            IndexedFilesProvider.notifyPeopleChanged(ctx)
         }
     }
 
@@ -394,6 +395,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     candidatePhotosToAdd = recentAll,
                 )
             }
+            IndexedFilesProvider.notifyPeopleChanged(ctx)
             refreshAll()
         }
     }
@@ -424,6 +426,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 _state.update { it.copy(people = people) }
             }
+            IndexedFilesProvider.notifyPeopleChanged(ctx)
             refreshAll()
         }
     }
@@ -523,6 +526,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             db.resetAllContactLinks()
             _state.update { it.copy(inspectingPerson = null, inspectingPersonPhotos = emptyList()) }
+            IndexedFilesProvider.notifyPeopleChanged(ctx)
             refreshAll()
         }
     }

@@ -283,6 +283,26 @@ class IndexedFilesProvider : ContentProvider() {
 
         const val METHOD_EXPORT_PEOPLE_SYNC = "export_people_sync"
         const val METHOD_IMPORT_PEOPLE_SYNC = "import_people_sync"
+        const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
+        private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
+
+        /**
+         * Notifies Better Ecosystem Services (only if explicitly approved in Privacy) that the
+         * People identity graph changed so it can immediately sync to paired devices.
+         */
+        fun notifyPeopleChanged(context: android.content.Context) {
+            val appCtx = context.applicationContext
+            val prefs = IndexPreferences(appCtx)
+            if (prefs.lockExternalAccess) return
+            val db = IndexDatabase.getInstance(appCtx)
+            if (!db.isClientAllowed(BES_PACKAGE)) return
+            runCatching {
+                val intent = android.content.Intent(ACTION_PEOPLE_CHANGED).apply {
+                    setPackage(BES_PACKAGE)
+                }
+                appCtx.sendBroadcast(intent)
+            }
+        }
 
         val ITEM_COLUMNS = arrayOf(
             "id",

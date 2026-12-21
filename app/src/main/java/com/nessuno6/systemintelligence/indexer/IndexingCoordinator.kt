@@ -394,6 +394,9 @@ object IndexingCoordinator {
                 embeddingsGenerated = totalEmbedded,
                 progressFraction = 1f,
             )
+            if (totalScanned > 0) {
+                com.nessuno6.systemintelligence.provider.IndexedFilesProvider.notifyPeopleChanged(appCtx)
+            }
         }
         return _progress.value
     }
