@@ -63,6 +63,7 @@ data class PersonCluster(
     val photoCount: Int,
     val isNamed: Boolean,
     val contactUri: String = "",
+    val distinctDays: Int = 1,
 )
 
 data class ClientAppRecord(
@@ -109,9 +110,29 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("src_apps_contacts", true)
         set(value) = prefs.edit().putBoolean("src_apps_contacts", value).apply()
 
+    var indexApps: Boolean
+        get() = prefs.getBoolean("src_apps", indexAppsContacts)
+        set(value) = prefs.edit().putBoolean("src_apps", value).apply()
+
+    var indexContacts: Boolean
+        get() = prefs.getBoolean("src_contacts", indexAppsContacts)
+        set(value) = prefs.edit().putBoolean("src_contacts", value).apply()
+
     var indexNotificationsCalendar: Boolean
         get() = prefs.getBoolean("src_notif_calendar", true)
         set(value) = prefs.edit().putBoolean("src_notif_calendar", value).apply()
+
+    var indexNotifications24h: Boolean
+        get() = prefs.getBoolean("src_notifications_24h", indexNotificationsCalendar)
+        set(value) = prefs.edit().putBoolean("src_notifications_24h", value).apply()
+
+    var indexCalendar: Boolean
+        get() = prefs.getBoolean("src_calendar", indexNotificationsCalendar)
+        set(value) = prefs.edit().putBoolean("src_calendar", value).apply()
+
+    var showSingleDayFaces: Boolean
+        get() = prefs.getBoolean("dev_show_single_day_faces", false)
+        set(value) = prefs.edit().putBoolean("dev_show_single_day_faces", value).apply()
 
     var enableNpuEmbeddings: Boolean
         get() = prefs.getBoolean("enable_npu_embeddings", true)

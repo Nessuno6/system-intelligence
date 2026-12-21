@@ -64,8 +64,11 @@ data class MainUiState(
     val nightEndHour: Int = 7,
     val indexPhotosVideos: Boolean = true,
     val indexFilesDocs: Boolean = true,
-    val indexAppsContacts: Boolean = true,
-    val indexNotificationsCalendar: Boolean = true,
+    val indexApps: Boolean = true,
+    val indexContacts: Boolean = true,
+    val indexNotifications24h: Boolean = true,
+    val indexCalendar: Boolean = true,
+    val showSingleDayFaces: Boolean = false,
     val enableNpuEmbeddings: Boolean = true,
     val enablePhotoOcr: Boolean = true,
     val enableFaceDetection: Boolean = true,
@@ -121,7 +124,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val stats = db.getStats(prefs)
             val runs = db.getRecentRuns(8)
             val clients = loadClientApps()
-            val people = db.getPeople()
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
             val contacts = db.getIndexedContacts(500)
             val perms = readPermissions()
             val estimate = IndexEstimator.estimate(ctx, db, prefs, _state.value.npuInfo)
@@ -143,8 +146,11 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     nightEndHour = prefs.nightEndHour,
                     indexPhotosVideos = prefs.indexPhotosVideos,
                     indexFilesDocs = prefs.indexFilesDocs,
-                    indexAppsContacts = prefs.indexAppsContacts,
-                    indexNotificationsCalendar = prefs.indexNotificationsCalendar,
+                    indexApps = prefs.indexApps,
+                    indexContacts = prefs.indexContacts,
+                    indexNotifications24h = prefs.indexNotifications24h,
+                    indexCalendar = prefs.indexCalendar,
+                    showSingleDayFaces = prefs.showSingleDayFaces,
                     enableNpuEmbeddings = prefs.enableNpuEmbeddings,
                     enablePhotoOcr = prefs.enablePhotoOcr,
                     enableFaceDetection = prefs.enableFaceDetection,
@@ -167,8 +173,8 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun triggerManualIndex() {
-        NighttimeScheduler.triggerManualIndexNow(ctx)
+    fun triggerManualIndex(onlySource: String? = null) {
+        NighttimeScheduler.triggerManualIndexNow(ctx, onlySource)
     }
 
     fun onSearchQueryChanged(query: String) {
@@ -326,8 +332,11 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         when (source) {
             "photos" -> prefs.indexPhotosVideos = enabled
             "files" -> prefs.indexFilesDocs = enabled
-            "apps" -> prefs.indexAppsContacts = enabled
-            "notif" -> prefs.indexNotificationsCalendar = enabled
+            "apps" -> prefs.indexApps = enabled
+            "contacts" -> prefs.indexContacts = enabled
+            "notif24" -> prefs.indexNotifications24h = enabled
+            "calendar" -> prefs.indexCalendar = enabled
+            "single_day_faces" -> prefs.showSingleDayFaces = enabled
             "npu" -> prefs.enableNpuEmbeddings = enabled
             "ocr" -> prefs.enablePhotoOcr = enabled
             "faces" -> prefs.enableFaceDetection = enabled

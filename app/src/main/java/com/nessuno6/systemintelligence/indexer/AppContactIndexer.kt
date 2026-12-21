@@ -16,12 +16,16 @@ class AppContactIndexer(
     private val db: IndexDatabase,
 ) {
     fun indexAll(
+        includeApps: Boolean = true,
+        includeContacts: Boolean = true,
         shouldContinue: () -> Boolean,
         onProgress: (String) -> Unit,
     ): Int {
         var count = 0
-        count += indexApps(shouldContinue)
-        if (shouldContinue()) {
+        if (includeApps) {
+            count += indexApps(shouldContinue)
+        }
+        if (includeContacts && shouldContinue()) {
             count += indexContacts(shouldContinue)
         }
         onProgress("Indexed $count apps & contacts")

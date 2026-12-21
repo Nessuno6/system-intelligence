@@ -666,11 +666,20 @@ class IndexDatabase private constructor(context: Context) :
         val out = mutableListOf<Pair<PersonCluster, FloatArray?>>()
         readableDatabase.rawQuery(
             """
-            SELECT p.id, p.name, p.is_named, p.avatar_path, p.contact_uri, p.descriptor, COUNT(f.item_id) AS cnt
+            SELECT
+                p.id,
+                p.name,
+                p.is_named,
+                p.avatar_path,
+                p.contact_uri,
+                p.descriptor,
+                COUNT(f.item_id) AS cnt,
+                COUNT(DISTINCT date(i.timestamp_ms / 1000, 'unixepoch', 'localtime')) AS distinct_days
             FROM people p
             LEFT JOIN photo_faces f ON f.person_id = p.id
+            LEFT JOIN indexed_items i ON i.id = f.item_id
             GROUP BY p.id
-            ORDER BY cnt DESC, p.is_named DESC, p.id ASC
+            ORDER BY cnt DESC, distinct_days DESC, p.is_named DESC, p.id ASC
             """.trimIndent(),
             null,
         ).use { c ->
@@ -683,6 +692,7 @@ class IndexDatabase private constructor(context: Context) :
                     avatarPath = c.getString(3),
                     contactUri = c.getString(4).orEmpty(),
                     photoCount = c.getInt(6),
+                    distinctDays = c.getInt(7),
                 )
                 out += cluster to descBytes?.let(::bytesToFloatArray)
             }
@@ -690,7 +700,44 @@ class IndexDatabase private constructor(context: Context) :
         return out
     }
 
-    fun getPeople(): List<PersonCluster> = getAllPeopleWithDescriptors().map { it.first }
+    /**
+     * Returns People sorted by most photo appearances.
+     * By default excludes unnamed people who only appear on a single calendar day
+     * (e.g., one-off birthday party guests or background strangers).
+     */
+    fun getPeople(includeSingleDayUnnamed: Boolean = false): List<PersonCluster> {
+        val all = getAllPeopleWithDescriptors().map { it.first }
+        return if (includeSingleDayUnnamed) {
+            all
+        } else {
+            all.filter { it.isNamed || it.distinctDays >= 2 }
+        }
+    }
+
+    /**
+     * Keeps notification history strictly limited to the last 24 hours.
+     */
+    fun pruneNotificationsOlderThan24Hours() {
+        val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val staleIds = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT id FROM indexed_items WHERE type = 'NOTIFICATION' AND timestamp_ms < ?",
+                arrayOf(cutoff.toString()),
+            ).use { c ->
+                while (c.moveToNext()) staleIds += c.getString(0)
+            }
+            for (id in staleIds) {
+                db.delete("indexed_items", "id = ?", arrayOf(id))
+                db.delete("indexed_items_fts", "item_id = ?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
 
     fun createPerson(name: String, avatarPath: String, descriptor: FloatArray): Long {
         val cv = ContentValues().apply {

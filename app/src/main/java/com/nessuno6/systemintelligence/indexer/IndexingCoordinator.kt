@@ -35,6 +35,7 @@ object IndexingCoordinator {
     suspend fun runFullIndex(
         context: Context,
         trigger: String,
+        onlySource: String? = null, // null = all enabled, or "photos" | "files" | "apps" | "contacts" | "calendar" | "notifications"
         shouldContinue: () -> Boolean,
     ): IndexingProgress {
         if (_progress.value.isRunning) return _progress.value
@@ -74,7 +75,19 @@ object IndexingCoordinator {
         )
 
         try {
-            if (prefs.indexPhotosVideos && shouldContinue()) {
+            val runPhotos = (onlySource == null && prefs.indexPhotosVideos) || onlySource == "photos"
+            val runFiles = (onlySource == null && prefs.indexFilesDocs) || onlySource == "files"
+            val runApps = (onlySource == null && prefs.indexApps) || onlySource == "apps"
+            val runContacts = (onlySource == null && prefs.indexContacts) || onlySource == "contacts"
+            val runCalendar = (onlySource == null && prefs.indexCalendar) || onlySource == "calendar"
+            val runNotifications = (onlySource == null && prefs.indexNotifications24h) || onlySource == "notifications"
+
+            if (runNotifications && shouldContinue()) {
+                updateProgress("Refreshing 24h notification history...", totalScanned, totalEmbedded)
+                db.pruneNotificationsOlderThan24Hours()
+            }
+
+            if (runPhotos && shouldContinue()) {
                 updateProgress("Scanning photos, EXIF & OCR...", totalScanned, totalEmbedded)
                 val photoStart = System.currentTimeMillis()
                 var batchPhotos = 0
@@ -98,7 +111,7 @@ object IndexingCoordinator {
                 totalScanned += photoCount
             }
 
-            if (prefs.indexFilesDocs && shouldContinue()) {
+            if (runFiles && shouldContinue()) {
                 updateProgress("Scanning files & documents...", totalScanned, totalEmbedded)
                 val fileStart = System.currentTimeMillis()
                 var batchFiles = 0
@@ -116,22 +129,24 @@ object IndexingCoordinator {
                 totalScanned += fileCount
             }
 
-            if (prefs.indexAppsContacts && shouldContinue()) {
+            if ((runApps || runContacts) && shouldContinue()) {
                 updateProgress("Scanning apps & contacts...", totalScanned, totalEmbedded)
                 totalScanned += AppContactIndexer(appCtx, db).indexAll(
+                    includeApps = runApps,
+                    includeContacts = runContacts,
                     shouldContinue = shouldContinue,
                 ) { msg ->
                     updateProgress(msg, totalScanned, totalEmbedded)
                 }
             }
 
-            if (prefs.indexNotificationsCalendar && shouldContinue()) {
+            if (runCalendar && shouldContinue()) {
                 updateProgress("Scanning calendar events...", totalScanned, totalEmbedded)
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
             // Dedicated MobileFaceNet (LiteRT) face recognition backfill + avatar self-healing
-            if (prefs.indexPhotosVideos && prefs.enableFaceDetection && shouldContinue()) {
+            if (runPhotos && prefs.enableFaceDetection && shouldContinue()) {
                 val pendingFaces = db.getPhotosNeedingFaceScan(limit = 250)
                 MobileFaceNetEngine(appCtx).use { faceNet ->
                     faceNet.ensureReady()

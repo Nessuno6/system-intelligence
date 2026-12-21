@@ -20,6 +20,7 @@ object NighttimeScheduler {
     const val NEXT_NIGHT_WORK_NAME = "system_intelligence_nighttime_next"
     const val MANUAL_WORK_NAME = "system_intelligence_manual_override"
     const val KEY_MANUAL_OVERRIDE = "manual_override"
+    const val KEY_ONLY_SOURCE = "only_source"
 
     fun isCharging(context: Context): Boolean {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
@@ -106,13 +107,17 @@ object NighttimeScheduler {
         )
     }
 
-    fun triggerManualIndexNow(context: Context) {
+    fun triggerManualIndexNow(context: Context, onlySource: String? = null) {
+        val data = Data.Builder()
+            .putBoolean(KEY_MANUAL_OVERRIDE, true)
+            .apply { if (onlySource != null) putString(KEY_ONLY_SOURCE, onlySource) }
+            .build()
         val req = OneTimeWorkRequestBuilder<NighttimeIndexWorker>()
-            .setInputData(Data.Builder().putBoolean(KEY_MANUAL_OVERRIDE, true).build())
+            .setInputData(data)
             .build()
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             MANUAL_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            ExistingWorkPolicy.REPLACE,
             req,
         )
     }

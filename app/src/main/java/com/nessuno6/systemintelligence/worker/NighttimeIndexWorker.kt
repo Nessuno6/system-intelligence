@@ -31,11 +31,17 @@ class NighttimeIndexWorker(
         }
 
         val currentCoroutine = coroutineContext
-        val trigger = if (isManual) "Manual override" else "Nighttime charging (NPU)"
+        val onlySource = inputData.getString(NighttimeScheduler.KEY_ONLY_SOURCE)
+        val trigger = when {
+            onlySource != null -> "Manual ($onlySource)"
+            isManual -> "Manual override"
+            else -> "Nighttime charging (NPU)"
+        }
 
         IndexingCoordinator.runFullIndex(
             context = applicationContext,
             trigger = trigger,
+            onlySource = onlySource,
             shouldContinue = {
                 if (!currentCoroutine.isActive || isStopped) return@runFullIndex false
                 if (isManual) return@runFullIndex true

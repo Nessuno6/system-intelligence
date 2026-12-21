@@ -1,12 +1,8 @@
 package com.nessuno6.systemintelligence.ui
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.graphics.BitmapFactory
 import android.os.Build
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -50,22 +46,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
@@ -89,9 +82,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -123,22 +114,20 @@ import com.nessuno6.systemintelligence.oneui.OneUiTopEdgeVeil
 import com.nessuno6.systemintelligence.oneui.RecoilKind
 import com.nessuno6.systemintelligence.oneui.oneUiGlass
 import com.nessuno6.systemintelligence.oneui.recoilClickable
-import com.nessuno6.systemintelligence.provider.IndexedFilesProvider
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.io.File
 
 @Composable
 fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showDeveloperOptions by rememberSaveable { mutableStateOf(false) }
 
     val navItems = listOf(
         OneUiNavItem(
-            label = "Overview",
+            label = "Home",
             icon = rememberVectorPainter(Icons.Rounded.Home), // ONEUI-FALLBACK
             iconMotion = OneUiNavIconMotion.Pop,
         ),
@@ -148,7 +137,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
             iconMotion = OneUiNavIconMotion.Tilt,
         ),
         OneUiNavItem(
-            label = "Apps",
+            label = "Privacy",
             icon = rememberVectorPainter(Icons.Rounded.Security), // ONEUI-FALLBACK
             iconMotion = OneUiNavIconMotion.DirectionalNudge,
         ),
@@ -167,7 +156,6 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
         val isWide = maxWidth >= 600.dp
 
         if (isWide) {
-            // Adaptive >=600dp layout: left navigation rail + content pane
             Row(Modifier.fillMaxSize()) {
                 OneUiSideRail(
                     items = navItems,
@@ -180,6 +168,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                         state = state,
                         viewModel = viewModel,
                         bottomBar = null,
+                        onOpenDeveloperOptions = { showDeveloperOptions = true },
                     )
                 }
             }
@@ -199,6 +188,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                         modifier = mod,
                     )
                 },
+                onOpenDeveloperOptions = { showDeveloperOptions = true },
             )
         }
 
@@ -211,6 +201,14 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 onOpenPhoto = { hit -> viewModel.openIndexedItem(hit) },
                 onRemovePhoto = { itemId -> viewModel.removePhotoFromPerson(itemId, person.id) },
                 onAddPhoto = { itemId -> viewModel.addPhotoToPerson(itemId, person.id) },
+            )
+        }
+
+        if (showDeveloperOptions) {
+            DeveloperOptionsDialog(
+                state = state,
+                viewModel = viewModel,
+                onDismiss = { showDeveloperOptions = false },
             )
         }
     }
@@ -266,17 +264,18 @@ private fun TabContent(
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState = remember { HazeState() },
     bottomBar: (@Composable (Modifier) -> Unit)?,
+    onOpenDeveloperOptions: () -> Unit,
 ) {
     when (selectedTab) {
-        0 -> OverviewTab(state, viewModel, hazeState, bottomBar)
+        0 -> HomeTab(state, viewModel, hazeState, bottomBar)
         1 -> SearchTab(state, viewModel, hazeState, bottomBar)
-        2 -> ConnectedAppsTab(state, viewModel, hazeState, bottomBar)
-        else -> SettingsTab(state, viewModel, hazeState, bottomBar)
+        2 -> PrivacyTab(state, viewModel, hazeState, bottomBar)
+        else -> SettingsTab(state, viewModel, hazeState, bottomBar, onOpenDeveloperOptions)
     }
 }
 
 @Composable
-private fun OverviewTab(
+private fun HomeTab(
     state: MainUiState,
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState,
@@ -305,9 +304,21 @@ private fun OverviewTab(
         permLauncher.launch(list.toTypedArray())
     }
 
+    val est = state.estimate
+    val totalDevice = est.inventory.totalDeviceItems
+    val coverageFrac = if (totalDevice > 0) {
+        (state.stats.totalItems.toFloat() / totalDevice.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
     OneUiHeroScaffold(
         title = "System Intelligence",
-        subtitle = "${state.stats.totalItems} indexed • ${state.stats.embeddedItems} NPU vectors",
+        subtitle = if (state.stats.totalItems > 0) {
+            "${state.stats.totalItems} items ready to search"
+        } else {
+            "On-device private index"
+        },
         actions = listOf(
             OneUiAction(
                 icon = rememberVectorPainter(Icons.Rounded.Refresh), // ONEUI-FALLBACK
@@ -315,95 +326,64 @@ private fun OverviewTab(
                 onClick = { viewModel.refreshAll() },
             ),
         ),
-        upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK // ONEUI-FALLBACK
+        upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
         hazeState = hazeState,
         bottomBar = bottomBar,
     ) {
+        // 1. Clean, calm Status & Progress card
         item {
-            OneUiSectionLabel("NPU & NIGHTTIME SCHEDULE")
             OneUiCardGroup {
-                OneUiListRow(
-                    title = state.npuInfo.vendor.displayName,
-                    value = state.npuInfo.socName,
-                    summary = "${state.npuInfo.detail}\n${state.embeddingStatus.statusLabel}",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Memory), // ONEUI-FALLBACK
-                    leadingCircleColor = c.accent,
-                )
                 val windowText = NighttimeScheduler.formatWindow(state.nightStartHour, state.nightEndHour)
-                val gateSummary = buildString {
-                    append("Window: $windowText • ")
-                    append(if (state.isCharging) "Charging now" else "On battery")
-                    append(" • ")
-                    append(if (state.isNightWindow) "Inside night window" else "Waiting for night")
+                val statusTitle = if (state.progress.isRunning) {
+                    "Indexing your device"
+                } else if (est.remainingTimeMs <= 0L && state.stats.totalItems > 0) {
+                    "Up to date"
+                } else {
+                    "Scheduled for tonight"
                 }
+                val statusSubtitle = if (state.progress.isRunning) {
+                    state.progress.estimatedRemainingMs?.let {
+                        "About ${IndexEstimator.formatDuration(it)} left"
+                    } ?: "Running on-device..."
+                } else if (est.remainingTimeMs > 0L) {
+                    "Runs automatically while charging ($windowText) • ~${IndexEstimator.formatDuration(est.remainingTimeMs)} remaining"
+                } else {
+                    "Updates automatically while charging ($windowText)"
+                }
+
                 OneUiListRow(
-                    title = "Charging & Nighttime Only",
-                    value = if (state.progress.isRunning) state.progress.phase else state.stats.lastRunSummary,
-                    summary = gateSummary,
+                    title = statusTitle,
+                    summary = statusSubtitle,
                     leadingIcon = painterResource(R.drawable.oui_ic_icon_charging),
                     leadingCircleColor = c.positive,
-                )
-                val est = state.estimate
-                val etaValue = if (state.progress.isRunning && state.progress.estimatedRemainingMs != null) {
-                    "Live ETA: ${IndexEstimator.formatDuration(state.progress.estimatedRemainingMs)} remaining"
-                } else if (est.remainingTimeMs > 0L) {
-                    "~${IndexEstimator.formatDuration(est.remainingTimeMs)} remaining (full: ~${IndexEstimator.formatDuration(est.fullIndexTimeMs)})"
-                } else if (est.inventory.totalDeviceItems > 0) {
-                    "All ${est.inventory.totalDeviceItems} files up to date (full: ~${IndexEstimator.formatDuration(est.fullIndexTimeMs)})"
-                } else {
-                    "Grant media/file permissions to measure device inventory"
-                }
-                val etaSummary = buildString {
-                    append("${est.inventory.totalPhotos} photos • ${est.inventory.totalFiles} files • ${est.pendingEmbeddingsTotal} NPU vectors pending\n")
-                    append(
-                        if (est.calibratedFromRealData) {
-                            "Calibrated from real device speed (${est.msPerPhoto.toInt()} ms/photo, ${est.msPerEmbedding.toInt()} ms/NPU vec)"
-                        } else {
-                            "SoC-calibrated estimate (${state.npuInfo.vendor.displayName}) — refines automatically after first run"
-                        },
-                    )
-                }
-                OneUiListRow(
-                    title = "Estimated Index Time",
-                    value = etaValue,
-                    summary = etaSummary,
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Schedule), // ONEUI-FALLBACK
-                    leadingCircleColor = Color(0xFF0EA5E9),
                     showDivider = false,
                 )
-                val totalDevice = est.inventory.totalDeviceItems
-                val coverageFrac = if (totalDevice > 0) {
-                    (state.stats.totalItems.toFloat() / totalDevice.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
+
                 val activeFrac = if (state.progress.isRunning) state.progress.progressFraction else coverageFrac
-                val barLabelLeft = if (state.progress.isRunning) {
-                    state.progress.phase
-                } else if (totalDevice > 0) {
-                    "Index coverage (${state.stats.totalItems} / $totalDevice items)"
-                } else {
-                    "Index coverage"
-                }
-                val barLabelRight = when {
+                val rightLabel = when {
                     state.progress.isRunning && activeFrac != null -> "${(activeFrac * 100).toInt()}%"
-                    state.progress.isRunning -> "Working..."
+                    state.progress.isRunning -> "..."
                     else -> "${(coverageFrac * 100).toInt()}%"
+                }
+                val leftLabel = if (state.progress.isRunning) {
+                    "Working privately on your device"
+                } else {
+                    "Indexed"
                 }
                 OneUiProgressBarSection(
                     progress = activeFrac,
-                    leftLabel = barLabelLeft,
-                    rightLabel = barLabelRight,
+                    leftLabel = leftLabel,
+                    rightLabel = rightLabel,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OneUiCapsuleButton(
-                        text = if (state.progress.isRunning) "Indexing..." else "Index Now (Override)",
+                        text = if (state.progress.isRunning) "Indexing..." else "Index Now",
                         enabled = !state.progress.isRunning,
                         onClick = { viewModel.triggerManualIndex() },
                     )
@@ -411,8 +391,9 @@ private fun OverviewTab(
             }
         }
 
+        // 2. Recurring People & Faces (only people across multiple days or named)
         item {
-            OneUiSectionLabel("PEOPLE & FACES (${state.people.size} • MOST FREQUENT)")
+            OneUiSectionLabel("PEOPLE")
             PeopleStripCard(
                 people = state.people,
                 contacts = state.contacts,
@@ -422,71 +403,43 @@ private fun OverviewTab(
             )
         }
 
-        item {
-            OneUiSectionLabel("INDEXED SOURCES")
-            OneUiCardGroup {
-                val counts = state.stats.countsByType
-                OneUiListRow(
-                    title = "Photos & Videos",
-                    value = "${(counts[IndexedType.PHOTO] ?: 0) + (counts[IndexedType.VIDEO] ?: 0)} items",
-                    summary = "EXIF GPS, camera metadata, on-device OCR & multimodal NPU embeddings",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.PhotoLibrary), // ONEUI-FALLBACK
-                    leadingCircleColor = Color(0xFF4F7CFF),
-                )
-                OneUiListRow(
-                    title = "Files & Documents",
-                    value = "${counts[IndexedType.FILE] ?: 0} items",
-                    summary = "PDFs, Markdown, text, code & Office XML content snippets",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Description), // ONEUI-FALLBACK
-                    leadingCircleColor = Color(0xFF25B871),
-                )
-                OneUiListRow(
-                    title = "Apps & Contacts",
-                    value = "${(counts[IndexedType.APP] ?: 0) + (counts[IndexedType.CONTACT] ?: 0)} items",
-                    summary = "Launchable apps, package IDs, phone numbers & emails",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Apps), // ONEUI-FALLBACK
-                    leadingCircleColor = Color(0xFF8B5CF6),
-                )
-                OneUiListRow(
-                    title = "Notifications & Calendar",
-                    value = "${(counts[IndexedType.NOTIFICATION] ?: 0) + (counts[IndexedType.CALENDAR] ?: 0)} items",
-                    summary = "Captured notifications & upcoming/past calendar events",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.CalendarMonth), // ONEUI-FALLBACK
-                    leadingCircleColor = Color(0xFFF59E1B),
-                    showDivider = false,
-                )
-            }
-        }
-
-        item {
-            OneUiSectionLabel("DATA ACCESS PERMISSIONS")
-            OneUiCardGroup {
-                val p = state.permissions
-                OneUiListRow(
-                    title = "Photos, Contacts & Calendar",
-                    value = if (p.mediaImages && p.contacts && p.calendar) "Granted" else "Tap to grant",
-                    summary = "Needed to scan MediaStore photos, EXIF GPS, contacts & events",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.CheckCircle), // ONEUI-FALLBACK
-                    leadingCircleColor = if (p.mediaImages) c.positive else c.warning,
-                    onClick = requestCorePermissions,
-                )
-                OneUiListRow(
-                    title = "All Files Access",
-                    value = if (p.allFiles) "Granted" else "Tap to open Settings",
-                    summary = "Required on Android 11+ to index PDFs, docs, and downloads",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Description), // ONEUI-FALLBACK
-                    leadingCircleColor = if (p.allFiles) c.positive else c.warning,
-                    onClick = { viewModel.openAllFilesPermissionSettings() },
-                )
-                OneUiListRow(
-                    title = "Notification Access",
-                    value = if (p.notificationListener) "Enabled" else "Optional — tap to enable",
-                    summary = "Captures notifications for overnight semantic indexing",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Notifications), // ONEUI-FALLBACK
-                    leadingCircleColor = if (p.notificationListener) c.positive else c.onSurfaceVariant,
-                    showDivider = false,
-                    onClick = { viewModel.openNotificationListenerSettings() },
-                )
+        // 3. Permissions card — only shown while any permission is still missing
+        val p = state.permissions
+        if (!p.mediaImages || !p.allFiles || !p.contacts || !p.calendar || !p.notificationListener) {
+            item {
+                OneUiSectionLabel("FINISH SETUP")
+                OneUiCardGroup {
+                    if (!p.mediaImages || !p.contacts || !p.calendar) {
+                        OneUiListRow(
+                            title = "Allow Photos, Contacts & Calendar",
+                            summary = "Tap to let System Intelligence index your library",
+                            leadingIcon = rememberVectorPainter(Icons.Rounded.CheckCircle), // ONEUI-FALLBACK
+                            leadingCircleColor = c.accent,
+                            showDivider = !p.allFiles || !p.notificationListener,
+                            onClick = requestCorePermissions,
+                        )
+                    }
+                    if (!p.allFiles) {
+                        OneUiListRow(
+                            title = "Allow All Files",
+                            summary = "Needed to index your PDFs and documents",
+                            leadingIcon = rememberVectorPainter(Icons.Rounded.Description), // ONEUI-FALLBACK
+                            leadingCircleColor = c.warning,
+                            showDivider = !p.notificationListener,
+                            onClick = { viewModel.openAllFilesPermissionSettings() },
+                        )
+                    }
+                    if (!p.notificationListener) {
+                        OneUiListRow(
+                            title = "24-Hour Notifications (Optional)",
+                            summary = "Tap to index your last 24 hours of notifications",
+                            leadingIcon = rememberVectorPainter(Icons.Rounded.Notifications), // ONEUI-FALLBACK
+                            leadingCircleColor = c.onSurfaceVariant,
+                            showDivider = false,
+                            onClick = { viewModel.openNotificationListenerSettings() },
+                        )
+                    }
+                }
             }
         }
     }
@@ -522,7 +475,7 @@ private fun SearchTab(
             item {
                 Spacer(Modifier.statusBarsPadding())
                 Text(
-                    text = "Search Index",
+                    text = "Search",
                     style = OneUi.type.hero,
                     color = c.onSurface,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -542,7 +495,7 @@ private fun SearchTab(
                 Spacer(Modifier.height(8.dp))
             }
 
-            if (state.people.isNotEmpty()) {
+            if (state.people.isNotEmpty() && state.searchQuery.isBlank()) {
                 item {
                     PeopleStripCard(
                         people = state.people,
@@ -559,11 +512,11 @@ private fun SearchTab(
                 item {
                     OneUiCardGroup {
                         OneUiListRow(
-                            title = if (state.searchQuery.isBlank()) "Index is empty" else "No matches found",
+                            title = if (state.searchQuery.isBlank()) "Nothing indexed yet" else "No results",
                             summary = if (state.searchQuery.isBlank()) {
-                                "Run a nighttime or manual index from Overview to populate photos, files, apps, and more."
+                                "Tap Index Now on the Home tab to get started."
                             } else {
-                                "Try a different keyword or semantic description."
+                                "Try another name, word, or description."
                             },
                             showDivider = false,
                         )
@@ -574,13 +527,6 @@ private fun SearchTab(
                     OneUiCardGroup {
                         state.searchResults.forEachIndexed { idx, hit ->
                             val item = hit.item
-                            val badge = when (hit.matchSource) {
-                                "face" -> "Face Match"
-                                "hybrid" -> "NPU + Keyword"
-                                "semantic" -> "NPU Semantic"
-                                "keyword" -> "Keyword"
-                                else -> item.type.label
-                            }
                             val icon = when (item.type) {
                                 IndexedType.PHOTO -> rememberVectorPainter(Icons.Rounded.PhotoLibrary) // ONEUI-FALLBACK
                                 IndexedType.VIDEO -> rememberVectorPainter(Icons.Rounded.VideoLibrary) // ONEUI-FALLBACK
@@ -592,11 +538,7 @@ private fun SearchTab(
                             }
                             OneUiListRow(
                                 title = item.title,
-                                value = "$badge • ${item.type.label}",
-                                summary = listOf(
-                                    item.shortDescription.ifBlank { item.subtitle },
-                                    item.bodyText.take(100),
-                                ).filter { it.isNotBlank() }.distinct().joinToString("\n"),
+                                summary = item.shortDescription.ifBlank { item.subtitle },
                                 leadingIcon = icon,
                                 showDivider = idx != state.searchResults.lastIndex,
                                 onClick = { viewModel.openIndexedItem(hit) },
@@ -610,7 +552,6 @@ private fun SearchTab(
         OneUiTopEdgeVeil(hazeState, Modifier.align(Alignment.TopCenter))
         OneUiBottomEdgeVeil(hazeState, Modifier.align(Alignment.BottomCenter))
 
-        // Thumb-zone floating glass search capsule above the bottom nav (One UI Rule 11)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -632,7 +573,7 @@ private fun SearchTab(
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (state.searchQuery.isEmpty()) {
                         Text(
-                            text = "Search photos, files, OCR, apps...",
+                            text = "Search photos, people, files...",
                             style = OneUi.type.body,
                             color = c.onSurfaceVariant,
                             maxLines = 1,
@@ -660,59 +601,28 @@ private fun SearchTab(
 }
 
 @Composable
-private fun ConnectedAppsTab(
+private fun PrivacyTab(
     state: MainUiState,
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState,
     bottomBar: (@Composable (Modifier) -> Unit)?,
 ) {
     val c = OneUi.colors
-    val context = LocalContext.current
-    val snippet = remember {
-        """
-        <!-- In client app AndroidManifest.xml (Wayfinder, Spotlight, etc.) -->
-        <uses-permission android:name="${IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES}" />
-
-        // 1. Search unified index:
-        val searchUri = Uri.parse("content://${IndexedFilesProvider.AUTHORITY}/search?q=passport&semantic=true")
-        context.contentResolver.query(searchUri, null, null, null, null)
-
-        // 2. Request a file's short description (e.g. from Wayfinder):
-        val descUri = Uri.parse("content://${IndexedFilesProvider.AUTHORITY}/describe")
-            .buildUpon().appendQueryParameter("path", "/storage/emulated/0/Download/invoice.pdf").build()
-        context.contentResolver.query(descUri, null, null, null, null)
-        """.trimIndent()
-    }
 
     OneUiHeroScaffold(
-        title = "Connected Apps",
-        subtitle = "Access indexed files permission",
-        actions = listOf(
-            OneUiAction(
-                icon = rememberVectorPainter(Icons.Rounded.ContentCopy), // ONEUI-FALLBACK
-                label = "Copy API snippet",
-                onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("System Intelligence API", snippet))
-                    Toast.makeText(context, "Copied client integration snippet", Toast.LENGTH_SHORT).show()
-                },
-            ),
-        ),
+        title = "Privacy",
+        subtitle = if (state.lockExternalAccess) "All external apps blocked" else "Only approved apps allowed",
+        actions = emptyList(),
         upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
         hazeState = hazeState,
         bottomBar = bottomBar,
     ) {
         item {
-            OneUiSectionLabel("ZERO-TRUST INDEX LOCK")
             OneUiCardGroup {
                 OneUiListRow(
-                    title = "Lock Index (Block All Apps)",
-                    value = if (state.lockExternalAccess) {
-                        "LOCKED • No external app can access indexed files"
-                    } else {
-                        "UNLOCKED • Only approved apps below can query"
-                    },
-                    summary = "Zero-trust default-deny: even apps holding ACCESS_INDEXED_FILES are blocked unless unlocked AND explicitly approved below. Cloud backup and cleartext traffic are permanently disabled.",
+                    title = "Keep index private",
+                    value = if (state.lockExternalAccess) "Locked" else "Custom access",
+                    summary = "Block all other apps from reading your indexed files and photos. Everything stays on this device.",
                     leadingIcon = rememberVectorPainter(Icons.Rounded.Lock), // ONEUI-FALLBACK
                     leadingCircleColor = if (state.lockExternalAccess) c.positive else c.warning,
                     showDivider = false,
@@ -728,57 +638,30 @@ private fun ConnectedAppsTab(
         }
 
         item {
-            OneUiSectionLabel("CUSTOM PERMISSION")
-            OneUiCardGroup {
-                OneUiListRow(
-                    title = "Access indexed files",
-                    value = IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES,
-                    summary = "Runtime dangerous permission. Other apps prompt you once, and you can revoke their access here at any time.",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Security), // ONEUI-FALLBACK
-                    leadingCircleColor = c.accent,
-                    showDivider = false,
-                )
-            }
-        }
-
-        item {
-            OneUiSectionLabel("APPS REQUESTING ACCESS (${state.clientApps.size})")
+            OneUiSectionLabel("APPS REQUESTING ACCESS")
             OneUiCardGroup {
                 if (state.clientApps.isEmpty()) {
                     OneUiListRow(
-                        title = "No client apps connected yet",
-                        summary = "Add <uses-permission android:name=\"${IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES}\" /> to Wayfinder, Spotlight, Photo Guesser, or BetterEcosystemServices.",
+                        title = "No apps have requested access",
+                        summary = "Apps like Wayfinder or Spotlight will appear here if they ask to search your index.",
                         showDivider = false,
                     )
                 } else {
                     state.clientApps.forEachIndexed { idx, app ->
                         OneUiListRow(
                             title = app.appLabel,
-                            value = if (app.hasSystemPermission) "System permission granted" else "Awaiting runtime grant",
-                            summary = "${app.packageName} • ${app.queryCount} queries",
+                            summary = if (app.allowed && !state.lockExternalAccess) "Allowed" else "Blocked",
                             showDivider = idx != state.clientApps.lastIndex,
                             trailing = {
                                 Switch(
-                                    checked = app.allowed,
+                                    checked = app.allowed && !state.lockExternalAccess,
+                                    enabled = !state.lockExternalAccess,
                                     onCheckedChange = { viewModel.setClientAllowed(app.packageName, it) },
                                     colors = SwitchDefaults.colors(checkedTrackColor = c.accent),
                                 )
                             },
                         )
                     }
-                }
-            }
-        }
-
-        item {
-            OneUiSectionLabel("CLIENT INTEGRATION")
-            OneUiCardGroup {
-                Column(Modifier.padding(16.dp)) {
-                    Text(
-                        text = snippet,
-                        style = OneUi.type.caption.copy(fontFamily = FontFamily.Monospace),
-                        color = c.onSurfaceVariant,
-                    )
                 }
             }
         }
@@ -791,25 +674,25 @@ private fun SettingsTab(
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState,
     bottomBar: (@Composable (Modifier) -> Unit)?,
+    onOpenDeveloperOptions: () -> Unit,
 ) {
     val c = OneUi.colors
-    val timeFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 
     OneUiHeroScaffold(
         title = "Settings",
-        subtitle = "System Intelligence v${BuildConfig.VERSION_NAME}",
+        subtitle = "Version ${BuildConfig.VERSION_NAME}",
         actions = emptyList(),
         upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
         hazeState = hazeState,
         bottomBar = bottomBar,
     ) {
         item {
-            OneUiSectionLabel("NIGHTTIME CHARGING WINDOW")
+            OneUiSectionLabel("NIGHTTIME SCHEDULE")
             OneUiCardGroup {
                 OneUiListRow(
-                    title = "Active window",
+                    title = "Index while charging",
                     value = NighttimeScheduler.formatWindow(state.nightStartHour, state.nightEndHour),
-                    summary = "Background indexing strictly requires charging + idle + inside this window.",
+                    summary = "Only runs automatically overnight while plugged in.",
                     leadingIcon = rememberVectorPainter(Icons.Rounded.NightsStay), // ONEUI-FALLBACK
                     leadingCircleColor = Color(0xFF5B63F6),
                     showDivider = false,
@@ -832,68 +715,18 @@ private fun SettingsTab(
         }
 
         item {
-            OneUiSectionLabel("INDEXING PIPELINE")
-            OneUiCardGroup {
-                ToggleRow("Photos & Videos", "EXIF GPS, albums & media metadata", state.indexPhotosVideos) {
-                    viewModel.setSourceEnabled("photos", it)
-                }
-                ToggleRow("On-device Photo OCR", "Extract text from screenshots & documents", state.enablePhotoOcr) {
-                    viewModel.setSourceEnabled("ocr", it)
-                }
-                ToggleRow(
-                    title = "MobileFaceNet Face Recognition",
-                    summary = "Eye-aligned 192-dim LiteRT face identity clustering",
-                    checked = state.enableFaceDetection,
-                ) {
-                    viewModel.setSourceEnabled("faces", it)
-                }
-                ToggleRow("Files & Documents", "PDF, Markdown, text, code & Office XML", state.indexFilesDocs) {
-                    viewModel.setSourceEnabled("files", it)
-                }
-                ToggleRow("Apps & Contacts", "Installed apps, phone numbers & emails", state.indexAppsContacts) {
-                    viewModel.setSourceEnabled("apps", it)
-                }
-                ToggleRow("Notifications & Calendar", "Captured alerts & calendar events", state.indexNotificationsCalendar) {
-                    viewModel.setSourceEnabled("notif", it)
-                }
-                ToggleRow(
-                    title = "NPU Semantic Embeddings",
-                    summary = "Use AICore EmbeddingGemma on Qualcomm/MediaTek NPU",
-                    checked = state.enableNpuEmbeddings,
-                    showDivider = false,
-                ) {
-                    viewModel.setSourceEnabled("npu", it)
-                }
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OneUiTextButton("Rebuild NPU Vectors") { viewModel.clearVectorsAndReindex() }
-                    OneUiTextButton("Re-cluster Faces") { viewModel.resetAndReclusterFaces() }
-                }
-            }
-        }
-
-        item {
-            OneUiSectionLabel("SECURITY & PRIVACY")
+            OneUiSectionLabel("SECURITY")
             OneUiCardGroup {
                 ToggleRow(
                     title = "App Lock (Fingerprint / PIN)",
-                    summary = "Require biometrics or device PIN whenever opening System Intelligence",
+                    summary = "Verify your identity before opening System Intelligence",
                     checked = state.appLockEnabled,
                 ) {
                     viewModel.setSourceEnabled("app_lock", it)
                 }
                 ToggleRow(
-                    title = "Lock External App Access",
-                    summary = "Block all external apps from querying System Intelligence",
-                    checked = state.lockExternalAccess,
-                ) {
-                    viewModel.setSourceEnabled("lock_external", it)
-                }
-                ToggleRow(
-                    title = "Block Screenshots (FLAG_SECURE)",
-                    summary = "Prevent screenshots and screen recording inside System Intelligence",
+                    title = "Block screenshots",
+                    summary = "Hide screen contents from screenshots and recents",
                     checked = state.screenPrivacyLock,
                     showDivider = false,
                 ) {
@@ -903,12 +736,11 @@ private fun SettingsTab(
         }
 
         item {
-            OneUiSectionLabel("SOFTWARE UPDATE (GITHUB)")
+            OneUiSectionLabel("UPDATES")
             OneUiCardGroup {
                 OneUiListRow(
-                    title = "System Intelligence v${BuildConfig.VERSION_NAME}",
-                    value = state.updateCheckMessage.ifBlank { "Checks GitHub Releases automatically every 24h" },
-                    summary = state.updateInfo?.releaseNotes?.take(180),
+                    title = "Software update",
+                    value = state.updateCheckMessage.ifBlank { "Version ${BuildConfig.VERSION_NAME}" },
                     leadingIcon = rememberVectorPainter(Icons.Rounded.SystemUpdate), // ONEUI-FALLBACK
                     leadingCircleColor = c.accent,
                     showDivider = false,
@@ -941,19 +773,17 @@ private fun SettingsTab(
             }
         }
 
-        if (state.recentRuns.isNotEmpty()) {
-            item {
-                OneUiSectionLabel("RECENT INDEXING RUNS")
-                OneUiCardGroup {
-                    state.recentRuns.forEachIndexed { idx, run ->
-                        OneUiListRow(
-                            title = "${run.trigger} • ${run.status}",
-                            value = "${run.itemsScanned} scanned • ${run.embeddingsGenerated} NPU vectors",
-                            summary = "${timeFmt.format(Date(run.finishedAtMs))} • ${run.accelerator}",
-                            showDivider = idx != state.recentRuns.lastIndex,
-                        )
-                    }
-                }
+        item {
+            OneUiSectionLabel("ADVANCED")
+            OneUiCardGroup {
+                OneUiListRow(
+                    title = "Developer options",
+                    summary = "Per-source indexing, NPU diagnostics, 24h notification history & API",
+                    leadingIcon = rememberVectorPainter(Icons.Rounded.Code), // ONEUI-FALLBACK
+                    leadingCircleColor = c.onSurfaceVariant,
+                    showDivider = false,
+                    onClick = onOpenDeveloperOptions,
+                )
             }
         }
     }
@@ -993,10 +823,6 @@ private fun OneUiProgressBarSection(
     }
 }
 
-/**
- * Samsung One UI 9 capsule progress bar: 6dp pill track (`surfaceContainer`),
- * decelerate-animated `accent` fill, and smooth sliding pill when indeterminate.
- */
 @Composable
 private fun OneUiProgressBar(
     progress: Float?,
@@ -1063,8 +889,8 @@ private fun PeopleStripCard(
     OneUiCardGroup {
         if (people.isEmpty()) {
             OneUiListRow(
-                title = "No faces indexed yet",
-                summary = "Run an index scan to detect faces in your Gallery photos. Tap any face to link their name so you can search for them.",
+                title = "No recurring people yet",
+                summary = "People who appear across multiple days will show up here automatically.",
                 leadingIcon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
                 leadingCircleColor = c.accent,
                 showDivider = false,
@@ -1079,7 +905,7 @@ private fun PeopleStripCard(
                     val isSelected = person.id == selectedPersonId
                     val bmp = remember(person.id, person.avatarPath) {
                         runCatching {
-                            val f = java.io.File(person.avatarPath)
+                            val f = File(person.avatarPath)
                             if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
                         }.getOrNull()
                     }
@@ -1135,7 +961,7 @@ private fun PeopleStripCard(
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                text = if (person.contactUri.isNotBlank()) "${person.photoCount} • Linked" else "${person.photoCount} • Link",
+                                text = if (person.contactUri.isNotBlank()) "${person.photoCount} • Linked" else "${person.photoCount} • Name",
                                 style = OneUi.type.navLabel,
                                 color = if (person.contactUri.isNotBlank()) c.positive else c.onSurfaceVariant,
                                 maxLines = 1,
@@ -1160,12 +986,12 @@ private fun PeopleStripCard(
             containerColor = c.surface,
             shape = OneUiShapes.Panel,
             title = {
-                Text("Link face to name or contact", style = OneUi.type.sectionHeader, color = c.onSurface)
+                Text("Name or link contact", style = OneUi.type.sectionHeader, color = c.onSurface)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Appears in ${person.photoCount} photo(s). Type a name or tap a Contact below:",
+                        text = "${person.photoCount} photo(s) across ${person.distinctDays} day(s).",
                         style = OneUi.type.listSecondary,
                         color = c.onSurfaceVariant,
                     )
@@ -1198,7 +1024,7 @@ private fun PeopleStripCard(
                 }
             },
             confirmButton = {
-                OneUiTextButton("Save Name") {
+                OneUiTextButton("Save") {
                     if (draftName.isNotBlank()) {
                         onRenamePerson(person.id, draftName, "")
                     }

@@ -117,7 +117,7 @@ class IntelligenceNotificationListenerService : NotificationListenerService() {
         if (sbn.isOngoing) return
 
         val prefs = IndexPreferences(applicationContext)
-        if (!prefs.indexNotificationsCalendar) return
+        if (!prefs.indexNotifications24h) return
 
         val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
@@ -131,7 +131,8 @@ class IntelligenceNotificationListenerService : NotificationListenerService() {
         }.getOrDefault(pkg)
 
         val itemId = "notif:${pkg}:${sbn.postTime}"
-        IndexDatabase.getInstance(applicationContext).upsertItem(
+        val db = IndexDatabase.getInstance(applicationContext)
+        db.upsertItem(
             IndexedItem(
                 id = itemId,
                 type = IndexedType.NOTIFICATION,
@@ -146,5 +147,6 @@ class IntelligenceNotificationListenerService : NotificationListenerService() {
                 modifiedMs = sbn.postTime,
             ),
         )
+        db.pruneNotificationsOlderThan24Hours()
     }
 }
