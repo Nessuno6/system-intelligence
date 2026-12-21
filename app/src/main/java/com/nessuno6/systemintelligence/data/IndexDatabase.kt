@@ -45,13 +45,13 @@ class IndexDatabase private constructor(context: Context) :
 
         db.execSQL(
             """
-            CREATE VIRTUAL TABLE indexed_items_fts USING fts5(
-                item_id UNINDEXED,
+            CREATE VIRTUAL TABLE indexed_items_fts USING fts4(
+                item_id,
                 title,
                 subtitle,
                 body_text,
                 tags,
-                tokenize='unicode61 remove_diacritics 2'
+                tokenize=unicode61
             )
             """.trimIndent(),
         )
@@ -84,7 +84,21 @@ class IndexDatabase private constructor(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Initial v1 schema
+        if (oldVersion < 2) {
+            db.execSQL("DROP TABLE IF EXISTS indexed_items_fts")
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE indexed_items_fts USING fts4(
+                    item_id,
+                    title,
+                    subtitle,
+                    body_text,
+                    tags,
+                    tokenize=unicode61
+                )
+                """.trimIndent(),
+            )
+        }
     }
 
     fun getModifiedMap(type: IndexedType): Map<String, Long> {
@@ -257,11 +271,11 @@ class IndexDatabase private constructor(context: Context) :
         if (ftsQuery.isNotEmpty()) {
             val typeClause = if (typeFilter != null) "AND i.type = ?" else ""
             val sql = """
-                SELECT i.*, bm25(indexed_items_fts, 4.0, 2.0, 1.0, 2.5) AS rank_score
+                SELECT i.*
                 FROM indexed_items_fts f
                 JOIN indexed_items i ON i.id = f.item_id
                 WHERE indexed_items_fts MATCH ? $typeClause
-                ORDER BY rank_score ASC
+                ORDER BY i.timestamp_ms DESC
                 LIMIT ?
             """.trimIndent()
             val args = buildList {
@@ -272,13 +286,18 @@ class IndexDatabase private constructor(context: Context) :
 
             runCatching {
                 readableDatabase.rawQuery(sql, args).use { c ->
-                    val rankCol = c.getColumnIndex("rank_score")
                     var rankIdx = 0
                     while (c.moveToNext()) {
                         val item = cursorToItem(c, includeEmbedding = false)
-                        val bm25 = if (rankCol >= 0) c.getDouble(rankCol) else 0.0
-                        val normScore = (1.0 / (1.0 + kotlin.math.abs(bm25) * 0.15)).coerceIn(0.2, 1.0) - (rankIdx * 0.002)
-                        keywordScores[item.id] = item to normScore.coerceAtLeast(0.05)
+                        val titleBoost = when {
+                            item.title.equals(trimmed, ignoreCase = true) -> 1.0
+                            item.title.startsWith(trimmed, ignoreCase = true) -> 0.88
+                            item.title.contains(trimmed, ignoreCase = true) -> 0.78
+                            item.tags.contains(trimmed, ignoreCase = true) -> 0.68
+                            else -> 0.58
+                        }
+                        val score = (titleBoost - rankIdx * 0.002).coerceAtLeast(0.1)
+                        keywordScores[item.id] = item to score
                         rankIdx++
                     }
                 }
@@ -528,7 +547,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         @Volatile
         private var instance: IndexDatabase? = null
