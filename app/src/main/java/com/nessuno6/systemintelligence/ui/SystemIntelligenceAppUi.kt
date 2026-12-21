@@ -8,6 +8,12 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -55,7 +61,6 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -88,6 +93,8 @@ import com.nessuno6.systemintelligence.oneui.OneUiCapsuleButton
 import com.nessuno6.systemintelligence.oneui.OneUiCardGroup
 import com.nessuno6.systemintelligence.oneui.OneUiChip
 import com.nessuno6.systemintelligence.oneui.OneUiDimens
+import com.nessuno6.systemintelligence.oneui.OneUiDuration
+import com.nessuno6.systemintelligence.oneui.OneUiEasing
 import com.nessuno6.systemintelligence.oneui.OneUiFloatingBottomBar
 import com.nessuno6.systemintelligence.oneui.OneUiHeroScaffold
 import com.nessuno6.systemintelligence.oneui.OneUiListRow
@@ -336,16 +343,31 @@ private fun OverviewTab(
                     leadingCircleColor = Color(0xFF0EA5E9),
                     showDivider = false,
                 )
-                if (state.progress.isRunning) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp)
-                            .clip(CircleShape),
-                        color = c.accent,
-                        trackColor = c.surfaceContainer,
-                    )
+                val totalDevice = est.inventory.totalDeviceItems
+                val coverageFrac = if (totalDevice > 0) {
+                    (state.stats.totalItems.toFloat() / totalDevice.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
                 }
+                val activeFrac = if (state.progress.isRunning) state.progress.progressFraction else coverageFrac
+                val barLabelLeft = if (state.progress.isRunning) {
+                    state.progress.phase
+                } else if (totalDevice > 0) {
+                    "Index coverage (${state.stats.totalItems} / $totalDevice items)"
+                } else {
+                    "Index coverage"
+                }
+                val barLabelRight = when {
+                    state.progress.isRunning && activeFrac != null -> "${(activeFrac * 100).toInt()}%"
+                    state.progress.isRunning -> "Working..."
+                    else -> "${(coverageFrac * 100).toInt()}%"
+                }
+                OneUiProgressBarSection(
+                    progress = activeFrac,
+                    leftLabel = barLabelLeft,
+                    rightLabel = barLabelRight,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -769,13 +791,11 @@ private fun SettingsTab(
                     showDivider = false,
                 )
                 state.downloadProgress?.let { prog ->
-                    LinearProgressIndicator(
-                        progress = { prog },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp)
-                            .clip(CircleShape),
-                        color = c.accent,
+                    OneUiProgressBarSection(
+                        progress = prog,
+                        leftLabel = "Downloading update...",
+                        rightLabel = "${(prog * 100).toInt()}%",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
                 Row(
@@ -812,6 +832,95 @@ private fun SettingsTab(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun OneUiProgressBarSection(
+    progress: Float?,
+    leftLabel: String,
+    rightLabel: String,
+    modifier: Modifier = Modifier,
+) {
+    val c = OneUi.colors
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = leftLabel,
+                style = OneUi.type.caption,
+                color = c.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = rightLabel,
+                style = OneUi.type.sectionLabel,
+                color = c.accent,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        OneUiProgressBar(progress = progress)
+    }
+}
+
+/**
+ * Samsung One UI 9 capsule progress bar: 6dp pill track (`surfaceContainer`),
+ * decelerate-animated `accent` fill, and smooth sliding pill when indeterminate.
+ */
+@Composable
+private fun OneUiProgressBar(
+    progress: Float?,
+    modifier: Modifier = Modifier,
+) {
+    val c = OneUi.colors
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(CircleShape)
+            .background(c.surfaceContainer),
+    ) {
+        if (progress != null) {
+            val animated by animateFloatAsState(
+                targetValue = progress.coerceIn(0f, 1f),
+                animationSpec = tween(durationMillis = OneUiDuration.Default, easing = OneUiEasing.Default),
+                label = "oneui_progress_fill",
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(animated)
+                    .clip(CircleShape)
+                    .background(c.accent),
+            )
+        } else {
+            val infinite = rememberInfiniteTransition(label = "oneui_progress_indeterminate")
+            val slide by infinite.animateFloat(
+                initialValue = -0.35f,
+                targetValue = 1.0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200, easing = OneUiEasing.Default),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "oneui_progress_slide",
+            )
+            val barWidth = maxWidth * 0.35f
+            val offsetX = maxWidth * slide
+            Box(
+                modifier = Modifier
+                    .padding(start = offsetX.coerceAtLeast(0.dp))
+                    .width(barWidth)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(c.accent),
+            )
         }
     }
 }

@@ -17,6 +17,7 @@ data class IndexingProgress(
     val phase: String = "Idle",
     val itemsScanned: Int = 0,
     val embeddingsGenerated: Int = 0,
+    val progressFraction: Float? = null,
     val estimatedRemainingMs: Long? = null,
 )
 
@@ -45,17 +46,42 @@ object IndexingCoordinator {
         var totalEmbedded = 0
         var status = "Completed"
 
-        _progress.value = IndexingProgress(isRunning = true, phase = "Starting scan...")
+        val preEstimate = IndexEstimator.estimate(appCtx, db, prefs, npuInfo)
+        val expectedScanWork = preEstimate.remainingItemsToScan.coerceAtLeast(1)
+        val expectedEmbedWork = if (prefs.enableNpuEmbeddings) preEstimate.pendingEmbeddingsTotal.coerceAtMost(300) else 0
+        val totalWorkUnits = (expectedScanWork + expectedEmbedWork).coerceAtLeast(1)
+
+        fun updateProgress(phase: String, scanned: Int, embedded: Int, etaMs: Long? = null) {
+            val doneUnits = (scanned + embedded).coerceAtMost(totalWorkUnits)
+            val frac = (doneUnits.toFloat() / totalWorkUnits.toFloat()).coerceIn(0.02f, 0.99f)
+            _progress.value = IndexingProgress(
+                isRunning = true,
+                phase = phase,
+                itemsScanned = scanned,
+                embeddingsGenerated = embedded,
+                progressFraction = frac,
+                estimatedRemainingMs = etaMs,
+            )
+        }
+
+        _progress.value = IndexingProgress(
+            isRunning = true,
+            phase = "Starting scan...",
+            progressFraction = null,
+            estimatedRemainingMs = preEstimate.remainingTimeMs.takeIf { it > 0L },
+        )
 
         try {
             if (prefs.indexPhotosVideos && shouldContinue()) {
-                _progress.value = _progress.value.copy(phase = "Scanning photos, EXIF & OCR...")
+                updateProgress("Scanning photos, EXIF & OCR...", totalScanned, totalEmbedded)
                 val photoStart = System.currentTimeMillis()
+                var batchPhotos = 0
                 val photoCount = PhotoVideoIndexer(appCtx, db).indexAll(
                     enableOcr = prefs.enablePhotoOcr,
                     shouldContinue = shouldContinue,
                 ) { msg ->
-                    _progress.value = _progress.value.copy(phase = msg, itemsScanned = totalScanned)
+                    batchPhotos += 25
+                    updateProgress(msg, totalScanned + batchPhotos, totalEmbedded)
                 }
                 val photoElapsed = System.currentTimeMillis() - photoStart
                 if (photoCount > 0) {
@@ -70,12 +96,14 @@ object IndexingCoordinator {
             }
 
             if (prefs.indexFilesDocs && shouldContinue()) {
-                _progress.value = _progress.value.copy(phase = "Scanning files & documents...", itemsScanned = totalScanned)
+                updateProgress("Scanning files & documents...", totalScanned, totalEmbedded)
                 val fileStart = System.currentTimeMillis()
+                var batchFiles = 0
                 val fileCount = FileDocumentIndexer(appCtx, db).indexAll(
                     shouldContinue = shouldContinue,
                 ) { msg ->
-                    _progress.value = _progress.value.copy(phase = msg, itemsScanned = totalScanned)
+                    batchFiles += 40
+                    updateProgress(msg, totalScanned + batchFiles, totalEmbedded)
                 }
                 val fileElapsed = System.currentTimeMillis() - fileStart
                 if (fileCount > 0) {
@@ -86,24 +114,21 @@ object IndexingCoordinator {
             }
 
             if (prefs.indexAppsContacts && shouldContinue()) {
-                _progress.value = _progress.value.copy(phase = "Scanning apps & contacts...", itemsScanned = totalScanned)
+                updateProgress("Scanning apps & contacts...", totalScanned, totalEmbedded)
                 totalScanned += AppContactIndexer(appCtx, db).indexAll(
                     shouldContinue = shouldContinue,
                 ) { msg ->
-                    _progress.value = _progress.value.copy(phase = msg, itemsScanned = totalScanned)
+                    updateProgress(msg, totalScanned, totalEmbedded)
                 }
             }
 
             if (prefs.indexNotificationsCalendar && shouldContinue()) {
-                _progress.value = _progress.value.copy(phase = "Scanning calendar events...", itemsScanned = totalScanned)
+                updateProgress("Scanning calendar events...", totalScanned, totalEmbedded)
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
             if (prefs.enableNpuEmbeddings && shouldContinue()) {
-                _progress.value = _progress.value.copy(
-                    phase = "Warming up ${npuInfo.vendor.displayName}...",
-                    itemsScanned = totalScanned,
-                )
+                updateProgress("Warming up ${npuInfo.vendor.displayName}...", totalScanned, totalEmbedded)
                 NpuEmbeddingEngine(appCtx).use { engine ->
                     val embStatus = engine.acquireReady()
                     if (embStatus != null && embStatus.available) {
@@ -153,16 +178,16 @@ object IndexingCoordinator {
                                 break
                             }
 
-                            if ((idx + 1) % 10 == 0 || idx == pending.lastIndex) {
+                            if ((idx + 1) % 5 == 0 || idx == pending.lastIndex) {
                                 val elapsed = (System.currentTimeMillis() - embedBatchStart).coerceAtLeast(1L)
                                 val done = (idx + 1).coerceAtLeast(1)
                                 val remaining = (pending.size - done).coerceAtLeast(0)
                                 val liveEtaMs = (elapsed.toDouble() / done * remaining).toLong()
-                                _progress.value = _progress.value.copy(
+                                updateProgress(
                                     phase = "NPU embedding $done/${pending.size} (${npuInfo.vendor.displayName})",
-                                    itemsScanned = totalScanned,
-                                    embeddingsGenerated = totalEmbedded,
-                                    estimatedRemainingMs = liveEtaMs,
+                                    scanned = totalScanned,
+                                    embedded = totalEmbedded,
+                                    etaMs = liveEtaMs,
                                 )
                             }
                         }
@@ -204,6 +229,7 @@ object IndexingCoordinator {
                 phase = status,
                 itemsScanned = totalScanned,
                 embeddingsGenerated = totalEmbedded,
+                progressFraction = 1f,
             )
         }
         return _progress.value
