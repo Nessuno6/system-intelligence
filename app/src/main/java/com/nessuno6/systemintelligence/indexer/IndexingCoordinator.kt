@@ -223,12 +223,7 @@ object IndexingCoordinator {
                                             }
                                         } else {
                                             runCatching {
-                                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                                appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                                                var sample = 1
-                                                while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
-                                                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                                                val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                                                val bmp = FaceIndexer.decodeUprightBitmap(appCtx, uri, 1536)
                                                 if (bmp != null) {
                                                     try {
                                                         faceIndexer.indexFacesInBitmap(itemId, bmp)

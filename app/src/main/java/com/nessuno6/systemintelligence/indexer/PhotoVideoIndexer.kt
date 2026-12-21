@@ -320,18 +320,7 @@ class PhotoVideoIndexer(
     }
 
     private fun decodeBoundedBitmap(uri: Uri): android.graphics.Bitmap? {
-        return runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            var sample = 1
-            while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, opts)
-            }
-        }.getOrNull()
+        return FaceIndexer.decodeUprightBitmap(context, uri, 1536)
     }
 
     companion object {

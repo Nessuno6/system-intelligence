@@ -196,6 +196,10 @@ class IndexPreferences(context: Context) {
         get() = prefs.getInt("measured_sample_count", 0)
         set(value) = prefs.edit().putInt("measured_sample_count", value).apply()
 
+    var avatarsUprightedV2: Boolean
+        get() = prefs.getBoolean("avatars_uprighted_v2", false)
+        set(value) = prefs.edit().putBoolean("avatars_uprighted_v2", value).apply()
+
     fun updateTimingEma(current: Float, batchElapsedMs: Long, batchCount: Int): Float {
         if (batchCount <= 0 || batchElapsedMs <= 0L) return current
         val observed = (batchElapsedMs.toFloat() / batchCount.toFloat()).coerceIn(1f, 30_000f)

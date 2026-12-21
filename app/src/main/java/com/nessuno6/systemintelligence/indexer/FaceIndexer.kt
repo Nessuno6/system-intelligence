@@ -2,8 +2,13 @@ package com.nessuno6.systemintelligence.indexer
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Rect
+import android.net.Uri
+import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
@@ -96,7 +101,7 @@ class FaceIndexer(
                     var updatedAvatarPath = person.avatarPath
                     var updatedScore = person.avatarScore
                     if (isBroken || (!person.avatarLocked && qualityScore > person.avatarScore + 2f)) {
-                        val portrait = cropHighResPortrait(bitmap, face.boundingBox)
+                        val portrait = cropHighResPortrait(bitmap, face)
                         if (portrait != null) {
                             try {
                                 val upgraded = File(facesDir, "portrait_${System.currentTimeMillis()}_p${person.id}.jpg")
@@ -129,7 +134,7 @@ class FaceIndexer(
                 } else {
                     val nextNum = existing.size + 1
                     val avatarFile = File(facesDir, "portrait_${System.currentTimeMillis()}_$nextNum.jpg")
-                    val portrait = cropHighResPortrait(bitmap, face.boundingBox)
+                    val portrait = cropHighResPortrait(bitmap, face)
                     if (portrait != null) {
                         try {
                             saveCropJpeg(portrait, avatarFile)
@@ -165,68 +170,89 @@ class FaceIndexer(
     }
 
     suspend fun repairEmptyAvatars() {
-        val broken = db.getPeople().filter { p ->
+        val broken = db.getPeople(includeSingleDayUnnamed = true, includeHidden = true).filter { p ->
             val f = p.avatarPath.takeIf { it.isNotBlank() }?.let(::File)
             f == null || !f.exists() || f.length() == 0L
         }
         if (broken.isEmpty()) return
         for (person in broken) {
-            val photos = db.getPhotosForPerson(person.id, limit = 3)
-            for (photo in photos) {
-                val uri = runCatching { android.net.Uri.parse(photo.uri) }.getOrNull() ?: continue
-                val bmp = runCatching {
-                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    context.contentResolver.openInputStream(uri)?.use {
-                        android.graphics.BitmapFactory.decodeStream(it, null, bounds)
-                    }
-                    var sample = 1
-                    while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) sample *= 2
-                    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-                    context.contentResolver.openInputStream(uri)?.use {
-                        android.graphics.BitmapFactory.decodeStream(it, null, opts)
-                    }
-                }.getOrNull() ?: continue
-                try {
-                    val faces = runCatching {
-                        detector.process(InputImage.fromBitmap(bmp, 0)).await()
-                    }.getOrDefault(emptyList())
-                    val firstFace = faces.firstOrNull() ?: continue
-                    val crop = cropHighResPortrait(bmp, firstFace.boundingBox) ?: continue
-                    val score = computeFaceQualityScore(firstFace)
-                    try {
-                        val healed = File(facesDir, "portrait_${System.currentTimeMillis()}_p${person.id}.jpg")
-                        if (saveCropJpeg(crop, healed)) {
-                            db.updatePersonAvatarPath(person.id, healed.absolutePath, avatarScore = score)
-                            break
-                        }
-                    } finally {
-                        if (!crop.isRecycled) crop.recycle()
-                    }
-                } finally {
-                    if (!bmp.isRecycled) bmp.recycle()
-                }
-            }
+            recropPersonAvatarUpright(person, preserveLock = person.avatarLocked)
         }
     }
 
     /**
-     * Manually sets a high-resolution 512x512 portrait cropped from [photoUriStr] as the
-     * locked cover photo for [personId] so automatic scans never overwrite the user's choice.
+     * Re-crops every existing person's avatar from their best linked photo using EXIF uprighting
+     * and eye-leveling rotation so previously sideways avatars become perfectly upright while
+     * preserving names, relationships, merges, and hidden status.
+     */
+    suspend fun repairAllAvatarsUpright(): Int {
+        val all = db.getAllPeopleWithDescriptors()
+        var repaired = 0
+        for ((person, _) in all) {
+            if (recropPersonAvatarUpright(person, preserveLock = person.avatarLocked)) {
+                repaired++
+            }
+        }
+        return repaired
+    }
+
+    private suspend fun recropPersonAvatarUpright(person: PersonCluster, preserveLock: Boolean): Boolean {
+        val photos = db.getPhotosForPerson(person.id, limit = 5)
+        var bestBmp: Bitmap? = null
+        var bestScore = -1f
+
+        for (photo in photos) {
+            val uri = runCatching { Uri.parse(photo.uri) }.getOrNull() ?: continue
+            val bmp = decodeUprightBitmap(context, uri, 1280) ?: continue
+            try {
+                val faces = runCatching {
+                    detector.process(InputImage.fromBitmap(bmp, 0)).await()
+                }.getOrDefault(emptyList())
+                val bestFace = faces.maxByOrNull { computeFaceQualityScore(it) } ?: continue
+                val score = computeFaceQualityScore(bestFace)
+                if (score > bestScore) {
+                    val crop = cropHighResPortrait(bmp, bestFace)
+                    if (crop != null) {
+                        bestBmp?.let { if (!it.isRecycled) it.recycle() }
+                        bestBmp = crop
+                        bestScore = score
+                    }
+                }
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+
+        val finalCrop = bestBmp ?: return false
+        return try {
+            val outFile = File(facesDir, "upright_${System.currentTimeMillis()}_p${person.id}.jpg")
+            if (saveCropJpeg(finalCrop, outFile)) {
+                val oldPath = person.avatarPath
+                db.updatePersonAvatarPath(
+                    personId = person.id,
+                    avatarPath = outFile.absolutePath,
+                    avatarScore = bestScore.coerceAtLeast(person.avatarScore),
+                    locked = preserveLock,
+                )
+                if (oldPath.isNotBlank() && oldPath != outFile.absolutePath) {
+                    runCatching { File(oldPath).delete() }
+                }
+                true
+            } else {
+                false
+            }
+        } finally {
+            if (!finalCrop.isRecycled) finalCrop.recycle()
+        }
+    }
+
+    /**
+     * Manually sets a high-resolution 512x512 upright & eye-leveled portrait cropped from [photoUriStr]
+     * as the locked cover photo for [personId] so automatic scans never overwrite the user's choice.
      */
     suspend fun setCustomCoverFromUri(personId: Long, photoUriStr: String): Boolean {
-        val uri = runCatching { android.net.Uri.parse(photoUriStr) }.getOrNull() ?: return false
-        val bmp = runCatching {
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use {
-                android.graphics.BitmapFactory.decodeStream(it, null, bounds)
-            }
-            var sample = 1
-            while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
-            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-            context.contentResolver.openInputStream(uri)?.use {
-                android.graphics.BitmapFactory.decodeStream(it, null, opts)
-            }
-        }.getOrNull() ?: return false
+        val uri = runCatching { Uri.parse(photoUriStr) }.getOrNull() ?: return false
+        val bmp = decodeUprightBitmap(context, uri, 1536) ?: return false
 
         try {
             val faces = runCatching {
@@ -234,7 +260,7 @@ class FaceIndexer(
             }.getOrDefault(emptyList())
             val bestFace = faces.maxByOrNull { computeFaceQualityScore(it) }
             val portrait = if (bestFace != null) {
-                cropHighResPortrait(bmp, bestFace.boundingBox)
+                cropHighResPortrait(bmp, bestFace)
             } else {
                 cropCenterSquare(bmp, PORTRAIT_SIZE_PX)
             } ?: return false
@@ -296,27 +322,103 @@ class FaceIndexer(
         }
 
         /**
-         * Crops a clean square portrait with generous framing (35% margin) up to 512x512px
-         * so person avatars look crisp and well-framed instead of tightly clipped.
+         * Decodes a bounded bitmap from [uri] and applies its JPEG EXIF orientation matrix
+         * so portrait/rotated camera photos are ALWAYS upright before face detection or display.
          */
-        private fun cropHighResPortrait(src: Bitmap, box: Rect): Bitmap? {
-            val side = (maxOf(box.width(), box.height()) * 1.72f).toInt().coerceAtLeast(64)
-            val cx = box.centerX()
-            val cy = box.centerY() - (box.height() * 0.06f).toInt()
-            val half = side / 2
-            val left = (cx - half).coerceIn(0, (src.width - 1).coerceAtLeast(0))
-            val top = (cy - half).coerceIn(0, (src.height - 1).coerceAtLeast(0))
-            val right = (left + side).coerceAtMost(src.width)
-            val bottom = (top + side).coerceAtMost(src.height)
-            val w = right - left
-            val h = bottom - top
-            if (w < 32 || h < 32) return null
+        fun decodeUprightBitmap(context: Context, uri: Uri, maxPx: Int): Bitmap? {
+            return runCatching {
+                val orientation = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        ExifInterface(input).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL,
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-            val raw = Bitmap.createBitmap(src, left, top, w, h)
-            val targetSize = minOf(PORTRAIT_SIZE_PX, maxOf(w, h))
-            val scaled = Bitmap.createScaledBitmap(raw, targetSize, targetSize, true)
-            if (scaled !== raw && !raw.isRecycled) raw.recycle()
-            return scaled
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, bounds)
+                }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
+                var sample = 1
+                while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val raw = context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, opts)
+                } ?: return@runCatching null
+
+                applyExifOrientation(raw, orientation)
+            }.getOrNull()
+        }
+
+        private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+            val m = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                    m.setRotate(180f)
+                    m.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    m.setRotate(90f)
+                    m.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    m.setRotate(-90f)
+                    m.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(270f)
+                else -> return src
+            }
+            val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+            if (rotated !== src && !src.isRecycled) src.recycle()
+            return rotated
+        }
+
+        /**
+         * Crops a clean, eye-leveled square portrait (512x512px) with generous framing:
+         * computes exact roll angle from eye landmarks (or headEulerAngleZ) and levels the head
+         * to 0° so every avatar is rotationally perfect.
+         */
+        private fun cropHighResPortrait(src: Bitmap, face: Face): Bitmap? {
+            val box = face.boundingBox
+            val side = (maxOf(box.width(), box.height()) * 1.72f).coerceAtLeast(64f)
+            val cx = box.exactCenterX()
+            val cy = box.exactCenterY() - (box.height() * 0.06f)
+
+            // Compute fine in-plane roll angle so eyes are perfectly horizontal
+            val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
+            val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+            val rollDeg = if (leftEye != null && rightEye != null) {
+                // In image coordinates, viewer's left eye is usually smaller X (rightEye of subject)
+                val p1 = if (leftEye.x <= rightEye.x) leftEye else rightEye
+                val p2 = if (leftEye.x <= rightEye.x) rightEye else leftEye
+                Math.toDegrees(kotlin.math.atan2((p2.y - p1.y).toDouble(), (p2.x - p1.x).toDouble())).toFloat()
+            } else {
+                -face.headEulerAngleZ
+            }
+
+            val targetSize = minOf(PORTRAIT_SIZE_PX, side.toInt().coerceAtLeast(64))
+            val out = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val scale = targetSize / side
+            val m = Matrix().apply {
+                postTranslate(-cx, -cy)
+                if (kotlin.math.abs(rollDeg) in 1.5f..55f) {
+                    postRotate(-rollDeg)
+                }
+                postScale(scale, scale)
+                postTranslate(targetSize / 2f, targetSize / 2f)
+            }
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(src, m, paint)
+            return out
         }
 
         private fun cropCenterSquare(src: Bitmap, maxPx: Int): Bitmap {

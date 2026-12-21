@@ -128,6 +128,20 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshAll()
         probeNpuStatus()
+        repairRotatedAvatarsOnce()
+    }
+
+    private fun repairRotatedAvatarsOnce() {
+        if (prefs.avatarsUprightedV2) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                FaceIndexer(ctx, db).use { indexer ->
+                    indexer.repairAllAvatarsUpright()
+                }
+                prefs.avatarsUprightedV2 = true
+                refreshAll()
+            }
+        }
     }
 
     fun refreshAll() {

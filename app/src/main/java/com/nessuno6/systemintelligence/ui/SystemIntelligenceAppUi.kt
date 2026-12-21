@@ -1666,15 +1666,9 @@ private fun SearchResultRow(
 private suspend fun loadSmallPhotoThumb(context: Context, uriStr: String): ImageBitmap? =
     withContext(Dispatchers.IO) {
         runCatching {
-            val uri = Uri.parse(uriStr)
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            var sample = 1
-            while (bounds.outWidth / sample > 128 || bounds.outHeight / sample > 128) sample *= 2
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, opts)?.asImageBitmap()
-            }
+            com.nessuno6.systemintelligence.indexer.FaceIndexer
+                .decodeUprightBitmap(context, Uri.parse(uriStr), 128)
+                ?.asImageBitmap()
         }.getOrNull()
     }
 

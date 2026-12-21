@@ -500,12 +500,6 @@ private fun PersonPhotoTile(
 private suspend fun loadThumbBitmap(context: Context, uriStr: String, maxPx: Int): Bitmap? =
     withContext(Dispatchers.IO) {
         runCatching {
-            val uri = Uri.parse(uriStr)
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            var sample = 1
-            while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) sample *= 2
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            com.nessuno6.systemintelligence.indexer.FaceIndexer.decodeUprightBitmap(context, Uri.parse(uriStr), maxPx)
         }.getOrNull()
     }
