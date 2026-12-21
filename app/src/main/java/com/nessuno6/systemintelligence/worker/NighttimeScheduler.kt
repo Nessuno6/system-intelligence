@@ -1,9 +1,14 @@
 package com.nessuno6.systemintelligence.worker
 
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
+import android.provider.Settings
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -21,6 +26,25 @@ object NighttimeScheduler {
     const val MANUAL_WORK_NAME = "system_intelligence_manual_override"
     const val KEY_MANUAL_OVERRIDE = "manual_override"
     const val KEY_ONLY_SOURCE = "only_source"
+    private const val EXACT_ALARM_REQ_CODE = 4201
+
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        return am.canScheduleExactAlarms()
+    }
+
+    fun openExactAlarmSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }
+        }
+    }
 
     fun isCharging(context: Context): Boolean {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
@@ -105,6 +129,35 @@ object NighttimeScheduler {
             ExistingWorkPolicy.REPLACE,
             nextNight,
         )
+
+        // 3. Exact alarm wake-up when "Alarms & reminders" permission is granted
+        scheduleExactNightAlarm(appCtx, forceNextDay = false)
+    }
+
+    fun scheduleExactNightAlarm(context: Context, forceNextDay: Boolean = false) {
+        val appCtx = context.applicationContext
+        if (!canScheduleExactAlarms(appCtx)) return
+        val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val prefs = IndexPreferences(appCtx)
+        val now = Calendar.getInstance()
+        val target = (now.clone() as Calendar).apply {
+            set(Calendar.HOUR_OF_DAY, prefs.nightStartHour)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (forceNextDay || timeInMillis <= now.timeInMillis + 60_000L) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+        val pi = PendingIntent.getBroadcast(
+            appCtx,
+            EXACT_ALARM_REQ_CODE,
+            Intent(appCtx, NighttimeAlarmReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        runCatching {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target.timeInMillis, pi)
+        }
     }
 
     fun triggerManualIndexNow(context: Context, onlySource: String? = null) {

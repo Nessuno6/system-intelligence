@@ -53,6 +53,7 @@ data class PermissionSnapshot(
     val contacts: Boolean = false,
     val calendar: Boolean = false,
     val notificationListener: Boolean = false,
+    val exactAlarms: Boolean = false,
 )
 
 data class MainUiState(
@@ -579,6 +580,10 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openExactAlarmPermissionSettings() {
+        NighttimeScheduler.openExactAlarmSettings(ctx)
+    }
+
     private fun readPermissions(): PermissionSnapshot {
         val img = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
@@ -590,7 +595,8 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         val contacts = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
         val calendar = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
         val notif = NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
-        return PermissionSnapshot(img, mediaLoc, allFiles, contacts, calendar, notif)
+        val exactAlarms = NighttimeScheduler.canScheduleExactAlarms(ctx)
+        return PermissionSnapshot(img, mediaLoc, allFiles, contacts, calendar, notif, exactAlarms)
     }
 
     private fun loadClientApps(): List<ClientAppRecord> {

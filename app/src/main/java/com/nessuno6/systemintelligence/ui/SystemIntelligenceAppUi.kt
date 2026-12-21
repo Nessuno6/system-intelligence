@@ -538,7 +538,7 @@ private fun HomeTab(
 
         // 3. Permissions card — only shown while any permission is still missing
         val p = state.permissions
-        if (!p.mediaImages || !p.allFiles || !p.contacts || !p.calendar || !p.notificationListener) {
+        if (!p.mediaImages || !p.allFiles || !p.contacts || !p.calendar || !p.notificationListener || !p.exactAlarms) {
             item {
                 OneUiSectionLabel("FINISH SETUP")
                 OneUiCardGroup {
@@ -548,7 +548,7 @@ private fun HomeTab(
                             summary = "Tap to let System Intelligence index your library",
                             leadingIcon = rememberVectorPainter(Icons.Rounded.CheckCircle), // ONEUI-FALLBACK
                             leadingCircleColor = c.accent,
-                            showDivider = !p.allFiles || !p.notificationListener,
+                            showDivider = !p.allFiles || !p.notificationListener || !p.exactAlarms,
                             onClick = requestCorePermissions,
                         )
                     }
@@ -558,8 +558,18 @@ private fun HomeTab(
                             summary = "Needed to index your PDFs and documents",
                             leadingIcon = rememberVectorPainter(Icons.Rounded.Description), // ONEUI-FALLBACK
                             leadingCircleColor = c.warning,
-                            showDivider = !p.notificationListener,
+                            showDivider = !p.notificationListener || !p.exactAlarms,
                             onClick = { viewModel.openAllFilesPermissionSettings() },
+                        )
+                    }
+                    if (!p.exactAlarms) {
+                        OneUiListRow(
+                            title = "Allow Alarms & reminders",
+                            summary = "Lets System Intelligence schedule exact nighttime scans while charging",
+                            leadingIcon = rememberVectorPainter(Icons.Rounded.NightsStay), // ONEUI-FALLBACK
+                            leadingCircleColor = Color(0xFF5B63F6),
+                            showDivider = !p.notificationListener,
+                            onClick = { viewModel.openExactAlarmPermissionSettings() },
                         )
                     }
                     if (!p.notificationListener) {
@@ -1118,6 +1128,17 @@ private fun SettingsTab(
                         ) { viewModel.updateNightWindow(s, e) }
                     }
                 }
+                OneUiListRow(
+                    title = "Alarms & reminders permission",
+                    value = if (state.permissions.exactAlarms) "Allowed" else "Tap to allow",
+                    summary = if (state.permissions.exactAlarms) {
+                        "Exact nighttime scan scheduling is active."
+                    } else {
+                        "Grant Alarms & reminders so scans start on time every night while charging."
+                    },
+                    showDivider = false,
+                    onClick = { viewModel.openExactAlarmPermissionSettings() },
+                )
             }
         }
 
