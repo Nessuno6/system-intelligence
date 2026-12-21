@@ -181,16 +181,18 @@ class FaceIndexer(
     }
 
     /**
-     * Re-crops every existing person's avatar from their best linked photo using EXIF uprighting,
-     * exact ArcFace/MobileFaceNet identity matching (never picking the wrong person in group photos),
-     * and eye-leveling rotation. Falls back to 0/90/180/270 rotation directly on the existing avatar
-     * if no linked photo yields a confident identity match.
+     * Re-crops visible recurring people's avatars (named or multi-day, never 1-day strangers)
+     * using EXIF uprighting and exact identity matching. Checks [shouldContinue] between each
+     * person so it immediately yields if unplugged or stopped.
      */
-    suspend fun repairAllAvatarsUpright(): Int {
-        val all = db.getAllPeopleWithDescriptors()
+    suspend fun repairAllAvatarsUpright(shouldContinue: () -> Boolean = { true }): Int {
+        val visibleIds = db.getPeople(includeSingleDayUnnamed = false, includeHidden = false)
+            .mapTo(HashSet()) { it.id }
+        val targets = db.getAllPeopleWithDescriptors().filter { (p, _) -> p.id in visibleIds }
         var repaired = 0
-        for ((person, storedDesc) in all) {
-            if (recropPersonAvatarUpright(person, storedDesc, preserveLock = person.avatarLocked)) {
+        for ((person, storedDesc) in targets) {
+            if (!shouldContinue()) break
+            if (recropPersonAvatarUpright(person, storedDesc, preserveLock = person.avatarLocked, maxPhotos = 2)) {
                 repaired++
             }
         }
@@ -293,8 +295,9 @@ class FaceIndexer(
         person: PersonCluster,
         storedDesc: FloatArray?,
         preserveLock: Boolean,
+        maxPhotos: Int = 3,
     ): Boolean {
-        val photos = db.getPhotosForPerson(person.id, limit = 8)
+        val photos = db.getPhotosForPerson(person.id, limit = maxPhotos)
         var bestBmp: Bitmap? = null
         var bestScore = -1f
 

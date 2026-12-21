@@ -184,6 +184,10 @@ object IndexingCoordinator {
                         val activeLabel = if (arcReady) arcFace.backendLabel else (fallbackFaceNet?.backendLabel ?: "Face Recognition")
                         FaceIndexer(appCtx, db, arcFace.takeIf { arcReady }, fallbackFaceNet).use { faceIndexer ->
                             faceIndexer.repairEmptyAvatars()
+                            if (!prefs.avatarsUprightedV3 && shouldContinue()) {
+                                faceIndexer.repairAllAvatarsUpright { shouldContinue() }
+                                if (shouldContinue()) prefs.avatarsUprightedV3 = true
+                            }
                             while (processedThisRun < batchLimit && canContinue()) {
                                 val chunkSize = if (runFacesAll) 100 else (batchLimit - processedThisRun).coerceAtMost(100)
                                 val pendingMedia = db.getMediaNeedingFaceScan(limit = chunkSize)

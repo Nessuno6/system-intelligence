@@ -128,27 +128,6 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshAll()
         probeNpuStatus()
-        repairRotatedAvatarsOnce()
-    }
-
-    private fun repairRotatedAvatarsOnce() {
-        if (prefs.avatarsUprightedV3) return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val arcFace = com.nessuno6.systemintelligence.npu.ArcFaceEngine(ctx)
-                val fallback = com.nessuno6.systemintelligence.npu.MobileFaceNetEngine(ctx)
-                try {
-                    FaceIndexer(ctx, db, arcFace, fallback).use { indexer ->
-                        indexer.repairAllAvatarsUpright()
-                    }
-                    prefs.avatarsUprightedV3 = true
-                    refreshAll()
-                } finally {
-                    arcFace.close()
-                    fallback.close()
-                }
-            }
-        }
     }
 
     fun refreshAll() {
