@@ -61,6 +61,7 @@ data class PersonCluster(
     val avatarPath: String,
     val photoCount: Int,
     val isNamed: Boolean,
+    val contactUri: String = "",
 )
 
 data class ClientAppRecord(

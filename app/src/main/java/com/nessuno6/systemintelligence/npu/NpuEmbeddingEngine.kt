@@ -134,16 +134,17 @@ class NpuEmbeddingEngine(private val context: Context) : AutoCloseable {
             model = ready
             val meta = runCatching { ready.getMetadata() }.getOrNull()
             val supportedDims = meta?.supportedOutputDimensions.orEmpty()
-            requestedOutputDim = chooseMrlDimension(supportedDims)
+            // Full native resolution (768-dim on embedding_gemma_v2) for maximum accuracy instead of MRL truncation
+            requestedOutputDim = null
             supportsImages = meta?.supportedModalities?.contains(Modality.IMAGE) == true
             modelSignature = runCatching { ready.getModelSignature() }.getOrDefault("")
             val deprecated = runCatching { ready.isDeprecated() }.getOrDefault(false)
 
             EmbeddingStatus(
                 available = true,
-                statusLabel = "Active on NPU ($modelSignature)",
+                statusLabel = "Full-resolution NPU ($modelSignature • ${supportedDims.maxOrNull() ?: 768}d)",
                 modelSignature = modelSignature,
-                outputDimension = requestedOutputDim ?: supportedDims.firstOrNull() ?: 768,
+                outputDimension = supportedDims.maxOrNull() ?: 768,
                 supportsImages = supportsImages,
                 isDeprecated = deprecated,
             )
@@ -161,7 +162,7 @@ class NpuEmbeddingEngine(private val context: Context) : AutoCloseable {
 
         return executeWithQuotaBackoff {
             val result = if (imageUri != null && supportsImages) {
-                val bitmap = runCatching { decodeBoundedBitmap(context, imageUri, 768) }.getOrNull()
+                val bitmap = runCatching { decodeBoundedBitmap(context, imageUri, 1280) }.getOrNull()
                 if (bitmap != null) {
                     try {
                         ImagePart(bitmap).use { part ->
@@ -177,6 +178,26 @@ class NpuEmbeddingEngine(private val context: Context) : AutoCloseable {
                 embedWithBackoff(active, text, task, imagePart = null, outputDimension = requestedOutputDim)
             }
             result.embedding.vector to result.modelSignature
+        }
+    }
+
+    /**
+     * Generates a deep neural face embedding on the NPU when multimodal image input is supported.
+     */
+    suspend fun embedFaceCrop(faceBitmap: Bitmap): FloatArray? {
+        val active = model ?: return null
+        if (!supportsImages) return null
+        return executeWithQuotaBackoff {
+            ImagePart(faceBitmap).use { part ->
+                val result = embedWithBackoff(
+                    model = active,
+                    rawText = "face portrait identity",
+                    taskConfig = TaskConfig.SemanticSimilarity(),
+                    imagePart = part,
+                    outputDimension = requestedOutputDim,
+                )
+                result.embedding.vector
+            }
         }
     }
 
@@ -245,7 +266,8 @@ class NpuEmbeddingEngine(private val context: Context) : AutoCloseable {
         }
 
         private fun chooseMrlDimension(supported: List<Int>): Int? {
-            return TARGET_MRL_DIM.takeIf { supported.size > 1 && it in supported }
+            // Return null to use full native resolution (768-dim) for maximum semantic accuracy
+            return null
         }
 
         fun truncateSurrogateSafe(text: String, maxChars: Int): String {

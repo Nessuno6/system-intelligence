@@ -74,6 +74,7 @@ class IndexDatabase private constructor(context: Context) :
                 name TEXT NOT NULL,
                 is_named INTEGER NOT NULL DEFAULT 0,
                 avatar_path TEXT NOT NULL DEFAULT '',
+                contact_uri TEXT NOT NULL DEFAULT '',
                 descriptor BLOB,
                 created_at_ms INTEGER NOT NULL DEFAULT 0
             )
@@ -156,6 +157,11 @@ class IndexDatabase private constructor(context: Context) :
         }
         if (oldVersion < 4) {
             db.execSQL("CREATE TABLE IF NOT EXISTS face_scanned_photos (item_id TEXT PRIMARY KEY)")
+        }
+        if (oldVersion < 5) {
+            runCatching {
+                db.execSQL("ALTER TABLE people ADD COLUMN contact_uri TEXT NOT NULL DEFAULT ''")
+            }
         }
     }
 
@@ -576,22 +582,23 @@ class IndexDatabase private constructor(context: Context) :
         val out = mutableListOf<Pair<PersonCluster, FloatArray?>>()
         readableDatabase.rawQuery(
             """
-            SELECT p.id, p.name, p.is_named, p.avatar_path, p.descriptor, COUNT(f.item_id) AS cnt
+            SELECT p.id, p.name, p.is_named, p.avatar_path, p.contact_uri, p.descriptor, COUNT(f.item_id) AS cnt
             FROM people p
             LEFT JOIN photo_faces f ON f.person_id = p.id
             GROUP BY p.id
-            ORDER BY p.is_named DESC, cnt DESC, p.id ASC
+            ORDER BY cnt DESC, p.is_named DESC, p.id ASC
             """.trimIndent(),
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                val descBytes = c.getBlob(4)
+                val descBytes = c.getBlob(5)
                 val cluster = PersonCluster(
                     id = c.getLong(0),
                     name = c.getString(1),
                     isNamed = c.getInt(2) != 0,
                     avatarPath = c.getString(3),
-                    photoCount = c.getInt(5),
+                    contactUri = c.getString(4).orEmpty(),
+                    photoCount = c.getInt(6),
                 )
                 out += cluster to descBytes?.let(::bytesToFloatArray)
             }
@@ -621,7 +628,7 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("photo_faces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun renamePerson(personId: Long, rawName: String) {
+    fun renamePerson(personId: Long, rawName: String, contactUri: String = "") {
         val clean = rawName.trim()
         if (clean.isEmpty()) return
         val db = writableDatabase
@@ -630,6 +637,7 @@ class IndexDatabase private constructor(context: Context) :
             val cv = ContentValues().apply {
                 put("name", clean)
                 put("is_named", 1)
+                if (contactUri.isNotBlank()) put("contact_uri", contactUri)
             }
             db.update("people", cv, "id = ?", arrayOf(personId.toString()))
 
@@ -711,6 +719,17 @@ class IndexDatabase private constructor(context: Context) :
         return out
     }
 
+    fun getIndexedContacts(limit: Int = 500): List<IndexedItem> {
+        val out = mutableListOf<IndexedItem>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM indexed_items WHERE type = 'CONTACT' ORDER BY title COLLATE NOCASE ASC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out += cursorToItem(c, includeEmbedding = false)
+        }
+        return out
+    }
+
     fun getPhotosForPerson(personId: Long, limit: Int = 60): List<IndexedItem> {
         val out = mutableListOf<IndexedItem>()
         readableDatabase.rawQuery(
@@ -778,7 +797,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
 
         @Volatile
         private var instance: IndexDatabase? = null

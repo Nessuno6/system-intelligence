@@ -17,6 +17,7 @@ import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexRunRecord
 import com.nessuno6.systemintelligence.data.IndexStats
+import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.data.SearchHit
@@ -73,6 +74,7 @@ data class MainUiState(
     val appLockEnabled: Boolean = false,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val people: List<PersonCluster> = emptyList(),
+    val contacts: List<IndexedItem> = emptyList(),
     val selectedPersonId: Long? = null,
     val searchQuery: String = "",
     val searchTypeFilter: IndexedType? = null,
@@ -117,6 +119,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val runs = db.getRecentRuns(8)
             val clients = loadClientApps()
             val people = db.getPeople()
+            val contacts = db.getIndexedContacts(500)
             val perms = readPermissions()
             val estimate = IndexEstimator.estimate(ctx, db, prefs, _state.value.npuInfo)
             val charging = NighttimeScheduler.isCharging(ctx)
@@ -129,6 +132,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     recentRuns = runs,
                     clientApps = clients,
                     people = people,
+                    contacts = contacts,
                     permissions = perms,
                     isCharging = charging,
                     isNightWindow = night,
@@ -188,9 +192,9 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun renamePerson(personId: Long, newName: String) {
+    fun renamePerson(personId: Long, newName: String, contactUri: String = "") {
         viewModelScope.launch(Dispatchers.IO) {
-            db.renamePerson(personId, newName)
+            db.renamePerson(personId, newName, contactUri)
             refreshAll()
         }
     }

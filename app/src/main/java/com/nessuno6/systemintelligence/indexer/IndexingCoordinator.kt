@@ -129,40 +129,49 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
-            // Backfill face detection on previously indexed photos that haven't been face-scanned yet
+            // Backfill high-accuracy face detection (ACCURATE + Landmarks + NPU when multimodal)
             if (prefs.indexPhotosVideos && prefs.enableFaceDetection && shouldContinue()) {
                 val pendingFaces = db.getPhotosNeedingFaceScan(limit = 150)
                 if (pendingFaces.isNotEmpty()) {
-                    updateProgress("Detecting faces in ${pendingFaces.size} photos...", totalScanned, totalEmbedded)
-                    FaceIndexer(appCtx, db).use { faceIndexer ->
-                        for ((idx, pair) in pendingFaces.withIndex()) {
-                            if (!shouldContinue()) break
-                            val (itemId, uriStr) = pair
-                            runCatching {
-                                val uri = Uri.parse(uriStr)
-                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                                var sample = 1
-                                while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) sample *= 2
-                                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                                val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                                if (bmp != null) {
-                                    try {
-                                        faceIndexer.indexFacesInBitmap(itemId, bmp)
-                                    } finally {
-                                        bmp.recycle()
+                    updateProgress("High-accuracy face scan (${pendingFaces.size} photos)...", totalScanned, totalEmbedded)
+                    val npuForFaces = if (prefs.enableNpuEmbeddings) {
+                        NpuEmbeddingEngine(appCtx).also { it.acquireReady() }
+                    } else {
+                        null
+                    }
+                    try {
+                        FaceIndexer(appCtx, db, npuForFaces).use { faceIndexer ->
+                            for ((idx, pair) in pendingFaces.withIndex()) {
+                                if (!shouldContinue()) break
+                                val (itemId, uriStr) = pair
+                                runCatching {
+                                    val uri = Uri.parse(uriStr)
+                                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                                    var sample = 1
+                                    while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                                    val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                                    if (bmp != null) {
+                                        try {
+                                            faceIndexer.indexFacesInBitmap(itemId, bmp)
+                                        } finally {
+                                            bmp.recycle()
+                                        }
                                     }
                                 }
-                            }
-                            db.markPhotoFaceScanned(itemId)
-                            if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
-                                updateProgress(
-                                    "Face scan ${idx + 1}/${pendingFaces.size} photos...",
-                                    totalScanned,
-                                    totalEmbedded,
-                                )
+                                db.markPhotoFaceScanned(itemId)
+                                if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
+                                    updateProgress(
+                                        "Face scan ${idx + 1}/${pendingFaces.size} photos...",
+                                        totalScanned,
+                                        totalEmbedded,
+                                    )
+                                }
                             }
                         }
+                    } finally {
+                        npuForFaces?.close()
                     }
                 }
             }

@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -96,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nessuno6.systemintelligence.BuildConfig
 import com.nessuno6.systemintelligence.R
+import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
@@ -397,12 +399,13 @@ private fun OverviewTab(
         }
 
         item {
-            OneUiSectionLabel("PEOPLE & FACES (${state.people.size})")
+            OneUiSectionLabel("PEOPLE & FACES (${state.people.size} • MOST FREQUENT)")
             PeopleStripCard(
                 people = state.people,
+                contacts = state.contacts,
                 selectedPersonId = state.selectedPersonId,
                 onSelectPerson = { viewModel.selectPersonForSearch(it) },
-                onRenamePerson = { id, name -> viewModel.renamePerson(id, name) },
+                onRenamePerson = { id, name, contactUri -> viewModel.renamePerson(id, name, contactUri) },
             )
         }
 
@@ -530,9 +533,10 @@ private fun SearchTab(
                 item {
                     PeopleStripCard(
                         people = state.people,
+                        contacts = state.contacts,
                         selectedPersonId = state.selectedPersonId,
                         onSelectPerson = { viewModel.selectPersonForSearch(it) },
-                        onRenamePerson = { id, name -> viewModel.renamePerson(id, name) },
+                        onRenamePerson = { id, name, contactUri -> viewModel.renamePerson(id, name, contactUri) },
                     )
                     Spacer(Modifier.height(10.dp))
                 }
@@ -1020,9 +1024,10 @@ private fun OneUiProgressBar(
 @Composable
 private fun PeopleStripCard(
     people: List<PersonCluster>,
+    contacts: List<IndexedItem>,
     selectedPersonId: Long?,
     onSelectPerson: (PersonCluster) -> Unit,
-    onRenamePerson: (Long, String) -> Unit,
+    onRenamePerson: (Long, String, String) -> Unit,
 ) {
     val c = OneUi.colors
     var renamingPerson by remember { mutableStateOf<PersonCluster?>(null) }
@@ -1107,9 +1112,9 @@ private fun PeopleStripCard(
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                text = "${person.photoCount} • Name",
+                                text = if (person.contactUri.isNotBlank()) "${person.photoCount} • Linked" else "${person.photoCount} • Link",
                                 style = OneUi.type.navLabel,
-                                color = c.onSurfaceVariant,
+                                color = if (person.contactUri.isNotBlank()) c.positive else c.onSurfaceVariant,
                                 maxLines = 1,
                             )
                             Spacer(Modifier.width(2.dp))
@@ -1122,17 +1127,22 @@ private fun PeopleStripCard(
     }
 
     renamingPerson?.let { person ->
+        val filteredContacts = remember(draftName, contacts) {
+            val q = draftName.trim()
+            if (q.isEmpty()) contacts.take(12)
+            else contacts.filter { it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true) }.take(12)
+        }
         AlertDialog(
             onDismissRequest = { renamingPerson = null },
             containerColor = c.surface,
             shape = OneUiShapes.Panel,
             title = {
-                Text("Link name to face", style = OneUi.type.sectionHeader, color = c.onSurface)
+                Text("Link face to name or contact", style = OneUi.type.sectionHeader, color = c.onSurface)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Searching this name will find all ${person.photoCount} photo(s) linked to this face.",
+                        text = "Appears in ${person.photoCount} photo(s). Type a name or tap a Contact below:",
                         style = OneUi.type.listSecondary,
                         color = c.onSurfaceVariant,
                     )
@@ -1140,14 +1150,34 @@ private fun PeopleStripCard(
                         value = draftName,
                         onValueChange = { draftName = it },
                         singleLine = true,
-                        placeholder = { Text("Enter person's name") },
+                        placeholder = { Text("Type name or search contacts...") },
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                    if (filteredContacts.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp),
+                        ) {
+                            items(filteredContacts, key = { it.id }) { contact ->
+                                OneUiListRow(
+                                    title = contact.title,
+                                    summary = contact.subtitle.takeIf { it.isNotBlank() },
+                                    showDivider = true,
+                                    onClick = {
+                                        onRenamePerson(person.id, contact.title, contact.uri)
+                                        renamingPerson = null
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                OneUiTextButton("Save") {
+                OneUiTextButton("Save Name") {
                     if (draftName.isNotBlank()) {
-                        onRenamePerson(person.id, draftName)
+                        onRenamePerson(person.id, draftName, "")
                     }
                     renamingPerson = null
                 }

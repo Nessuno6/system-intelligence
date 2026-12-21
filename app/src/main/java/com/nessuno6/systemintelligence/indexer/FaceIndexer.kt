@@ -9,26 +9,31 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.nessuno6.systemintelligence.data.IndexDatabase
+import com.nessuno6.systemintelligence.data.PersonCluster
+import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import kotlinx.coroutines.tasks.await
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
- * 100% on-device face detection & clustering for Gallery photos.
- * Crops face avatars into private app storage (`filesDir/faces/` with `.nomedia`),
- * computes an L2-normalized local facial descriptor, and clusters faces into People
- * that the user can name so searching a person's name finds all their photos.
+ * High-accuracy 100% on-device face detection & clustering for Gallery photos.
+ * Uses ML Kit Face Detection in PERFORMANCE_MODE_ACCURATE + LANDMARK_MODE_ALL,
+ * prefers deep NPU multimodal embeddings via [NpuEmbeddingEngine] when available,
+ * and falls back to a 192-dim RGB + edge-gradient facial descriptor.
  */
 class FaceIndexer(
     private val context: Context,
     private val db: IndexDatabase,
+    private val npuEngine: NpuEmbeddingEngine? = null,
 ) : AutoCloseable {
 
     private val detector: FaceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setMinFaceSize(0.08f)
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setMinFaceSize(0.06f)
             .build(),
     )
 
@@ -38,10 +43,6 @@ class FaceIndexer(
         if (!nomedia.exists()) runCatching { nomedia.createNewFile() }
     }
 
-    /**
-     * Detects faces in [bitmap], clusters them into `people`, links them to [itemId],
-     * and returns any already-named person names found in this photo.
-     */
     suspend fun indexFacesInBitmap(itemId: String, bitmap: Bitmap): List<String> {
         val faces = runCatching {
             detector.process(InputImage.fromBitmap(bitmap, 0)).await()
@@ -51,10 +52,13 @@ class FaceIndexer(
         val existing = db.getAllPeopleWithDescriptors().toMutableList()
         val matchedNamedPeople = LinkedHashSet<String>()
 
-        for (face in faces.take(6)) {
+        for (face in faces.take(8)) {
             val crop = cropFaceSquare(bitmap, face.boundingBox) ?: continue
             try {
-                val descriptor = computeFaceDescriptor(crop)
+                val npuVec = npuEngine?.embedFaceCrop(crop)
+                val descriptor = npuVec ?: computeRichFaceDescriptor(crop)
+                val threshold = if (npuVec != null) NPU_MATCH_THRESHOLD else LOCAL_MATCH_THRESHOLD
+
                 var bestPersonId = -1L
                 var bestPersonName = ""
                 var bestIsNamed = false
@@ -71,7 +75,7 @@ class FaceIndexer(
                     }
                 }
 
-                if (bestPersonId > 0L && bestSim >= MATCH_THRESHOLD) {
+                if (bestPersonId > 0L && bestSim >= threshold) {
                     db.linkPhotoFace(itemId, bestPersonId, bestSim.toFloat())
                     if (bestIsNamed && bestPersonName.isNotBlank()) {
                         matchedNamedPeople += bestPersonName
@@ -81,7 +85,7 @@ class FaceIndexer(
                     val avatarFile = File(facesDir, "face_${System.currentTimeMillis()}_$nextNum.jpg")
                     runCatching {
                         FileOutputStream(avatarFile).use { out ->
-                            crop.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                            crop.compress(Bitmap.CompressFormat.JPEG, 88, out)
                         }
                     }
                     val newId = db.createPerson(
@@ -91,7 +95,7 @@ class FaceIndexer(
                     )
                     if (newId > 0L) {
                         db.linkPhotoFace(itemId, newId, 1.0f)
-                        existing += com.nessuno6.systemintelligence.data.PersonCluster(
+                        existing += PersonCluster(
                             id = newId,
                             name = "Person $nextNum",
                             avatarPath = avatarFile.absolutePath,
@@ -112,54 +116,69 @@ class FaceIndexer(
     }
 
     companion object {
-        private const val MATCH_THRESHOLD = 0.89
+        private const val NPU_MATCH_THRESHOLD = 0.85
+        private const val LOCAL_MATCH_THRESHOLD = 0.90
 
         private fun cropFaceSquare(src: Bitmap, box: Rect): Bitmap? {
-            val padX = (box.width() * 0.22f).toInt()
-            val padY = (box.height() * 0.25f).toInt()
+            val padX = (box.width() * 0.24f).toInt()
+            val padY = (box.height() * 0.28f).toInt()
             val left = (box.left - padX).coerceIn(0, src.width - 1)
             val top = (box.top - padY).coerceIn(0, src.height - 1)
             val right = (box.right + padX).coerceIn(left + 1, src.width)
             val bottom = (box.bottom + padY).coerceIn(top + 1, src.height)
             val w = right - left
             val h = bottom - top
-            if (w < 24 || h < 24) return null
+            if (w < 28 || h < 28) return null
             val raw = Bitmap.createBitmap(src, left, top, w, h)
-            val scaled = Bitmap.createScaledBitmap(raw, 96, 96, true)
+            val scaled = Bitmap.createScaledBitmap(raw, 128, 128, true)
             if (scaled !== raw) raw.recycle()
             return scaled
         }
 
         /**
-         * Computes a compact 64-dim L2-normalized spatial luminance + chroma descriptor
-         * over an 8x8 grid of the cropped face (zero external network, fast on-device).
+         * 192-dim L2-normalized spatial luminance + chroma + edge-gradient descriptor
+         * over an 8x8 grid (3 channels per cell: centered luma, chroma R-B, local edge magnitude).
          */
-        fun computeFaceDescriptor(faceCrop: Bitmap): FloatArray {
+        fun computeRichFaceDescriptor(faceCrop: Bitmap): FloatArray {
             val grid = 8
             val tiny = Bitmap.createScaledBitmap(faceCrop, grid, grid, true)
-            val vec = FloatArray(grid * grid)
-            var sum = 0f
+            val lumaGrid = FloatArray(grid * grid)
+            val chromaGrid = FloatArray(grid * grid)
+            var lumaSum = 0f
             try {
                 for (y in 0 until grid) {
                     for (x in 0 until grid) {
                         val px = tiny.getPixel(x, y)
-                        val r = Color.red(px)
-                        val g = Color.green(px)
-                        val b = Color.blue(px)
+                        val r = Color.red(px).toFloat()
+                        val g = Color.green(px).toFloat()
+                        val b = Color.blue(px).toFloat()
                         val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                        vec[y * grid + x] = luma
-                        sum += luma
+                        lumaGrid[y * grid + x] = luma
+                        chromaGrid[y * grid + x] = (r - b) * 0.5f
+                        lumaSum += luma
                     }
                 }
             } finally {
                 if (tiny !== faceCrop) tiny.recycle()
             }
-            val mean = sum / vec.size
+
+            val mean = lumaSum / lumaGrid.size
+            val vec = FloatArray(grid * grid * 3)
             var normSq = 0.0
-            for (i in vec.indices) {
-                val centered = vec[i] - mean
-                vec[i] = centered
-                normSq += centered * centered
+            for (y in 0 until grid) {
+                for (x in 0 until grid) {
+                    val idx = y * grid + x
+                    val lCentered = lumaGrid[idx] - mean
+                    val right = lumaGrid[y * grid + (x + 1).coerceAtMost(grid - 1)]
+                    val down = lumaGrid[(y + 1).coerceAtMost(grid - 1) * grid + x]
+                    val edge = abs(lumaGrid[idx] - right) + abs(lumaGrid[idx] - down)
+
+                    val base = idx * 3
+                    vec[base] = lCentered
+                    vec[base + 1] = chromaGrid[idx]
+                    vec[base + 2] = edge
+                    normSq += lCentered * lCentered + chromaGrid[idx] * chromaGrid[idx] + edge * edge
+                }
             }
             val norm = sqrt(normSq).toFloat().coerceAtLeast(1e-5f)
             for (i in vec.indices) vec[i] /= norm

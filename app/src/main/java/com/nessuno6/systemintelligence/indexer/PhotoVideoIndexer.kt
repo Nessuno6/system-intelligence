@@ -319,7 +319,7 @@ class PhotoVideoIndexer(
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             var sample = 1
-            while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
+            while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
