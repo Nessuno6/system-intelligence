@@ -2,7 +2,9 @@
 package com.nessuno6.systemintelligence.oneui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -90,96 +94,127 @@ fun OneUiFloatingBottomBar(
             switchTick.intValue++
         }
     }
-    Row(
+    val resolvedItemWidth = itemWidth.coerceIn(OneUiDimens.BottomNavItemMin, OneUiDimens.BottomNavItemMax)
+    val indicatorOffset by animateDpAsState(
+        targetValue = resolvedItemWidth * selectedIndex,
+        animationSpec = tween(durationMillis = OneUiDuration.NavIconAnim, easing = OneUiEasing.Default),
+        label = "nav_pill_slide",
+    )
+    val pillPulse = remember { Animatable(0f) }
+    LaunchedEffect(switchTick.intValue) {
+        if (switchTick.intValue > 0) {
+            pillPulse.snapTo(1f)
+            pillPulse.animateTo(0f, tween(OneUiDuration.RecoilRelease, easing = OneUiEasing.Default))
+        }
+    }
+
+    Box(
         modifier
             .widthIn(max = OneUiDimens.BottomNavMaxWidth)
             .height(OneUiDimens.BottomNavHeight)
             .oneUiGlass(hazeState, CircleShape)
             .padding(horizontal = pad),
-        verticalAlignment = Alignment.CenterVertically,
+        contentAlignment = Alignment.CenterStart,
     ) {
-        items.forEachIndexed { i, item ->
-            val selected = i == selectedIndex
-            // Tab change: indicator jumps (no slide), starts darker and relaxes with the recoil release curve.
-            val pulse = remember { Animatable(0f) }
-            // Mandatory semantic icon animation on every tab switch (references/08 Â§4.1).
-            val iconAnim = remember { Animatable(1f) }
-            val itemDir = remember { mutableFloatStateOf(0f) }
-            LaunchedEffect(selected) {
-                if (selected) {
-                    pulse.snapTo(1f)
-                    pulse.animateTo(0f, tween(OneUiDuration.RecoilRelease, easing = OneUiEasing.Default))
+        Box(
+            Modifier
+                .offset(x = indicatorOffset)
+                .width(resolvedItemWidth)
+                .height(OneUiDimens.BottomNavHeight)
+                .padding(vertical = OneUiDimens.SelectedInset)
+                .graphicsLayer {
+                    scaleX = 1f + 0.08f * pillPulse.value
+                    scaleY = 1f - 0.06f * pillPulse.value
                 }
-            }
-            LaunchedEffect(switchTick.intValue) {
-                if (selected && switchTick.intValue > 0) {
-                    itemDir.floatValue = travelDirRef.floatValue
-                    iconAnim.snapTo(0f)
-                    val easing = if (item.iconMotion == OneUiNavIconMotion.Pop) OneUiEasing.Overshoot else OneUiEasing.Default
-                    iconAnim.animateTo(1f, tween(OneUiDuration.NavIconAnim, easing = easing))
-                } else if (!selected) {
-                    iconAnim.snapTo(1f)
+                .background(
+                    c.selectedCapsule.copy(alpha = (c.selectedCapsule.alpha * (1f + 1.3f * pillPulse.value)).coerceAtMost(0.55f)),
+                    CircleShape,
+                ),
+        )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            items.forEachIndexed { i, item ->
+                val selected = i == selectedIndex
+                val iconAnim = remember { Animatable(1f) }
+                val itemDir = remember { mutableFloatStateOf(0f) }
+                val contentTint by animateColorAsState(
+                    targetValue = if (selected) c.accent else c.onSurface,
+                    animationSpec = tween(OneUiDuration.Default, easing = OneUiEasing.Default),
+                    label = "nav_tint",
+                )
+                LaunchedEffect(switchTick.intValue) {
+                    if (selected && switchTick.intValue > 0) {
+                        itemDir.floatValue = travelDirRef.floatValue
+                        iconAnim.snapTo(0f)
+                        val easing = if (item.iconMotion == OneUiNavIconMotion.Pop) OneUiEasing.Overshoot else OneUiEasing.Default
+                        iconAnim.animateTo(1f, tween(OneUiDuration.NavIconAnim, easing = easing))
+                    } else if (!selected) {
+                        iconAnim.snapTo(1f)
+                    }
                 }
-            }
-            Box(
-                Modifier
-                    .width(itemWidth.coerceIn(OneUiDimens.BottomNavItemMin, OneUiDimens.BottomNavItemMax))
-                    .height(OneUiDimens.BottomNavHeight)
-                    .padding(vertical = OneUiDimens.SelectedInset)
-                    .recoilClickable(RecoilKind.Button, CircleShape, role = Role.Tab) { onSelect(i) },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (selected) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { val s = 1f - 0.04f * pulse.value; scaleX = s; scaleY = s }
-                            .background(c.selectedCapsule.copy(alpha = c.selectedCapsule.alpha * (1f + 1.6f * pulse.value)), CircleShape)
-                    )
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    Icon(
-                        if (selected) item.selectedIcon else item.icon,
-                        contentDescription = if (iconOnly) item.label else null,
-                        tint = c.onSurface,
-                        modifier = Modifier
-                            .size(OneUiDimens.IconSize)
-                            .graphicsLayer {
-                                val t = iconAnim.value
-                                if (t == 1f) return@graphicsLayer
-                                when (item.iconMotion) {
-                                    OneUiNavIconMotion.Rotate -> {
-                                        rotationZ = -60f * (1f - t)
+                Box(
+                    Modifier
+                        .width(resolvedItemWidth)
+                        .height(OneUiDimens.BottomNavHeight)
+                        .padding(vertical = OneUiDimens.SelectedInset)
+                        .recoilClickable(RecoilKind.Button, CircleShape, role = Role.Tab) { onSelect(i) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                        Icon(
+                            if (selected) item.selectedIcon else item.icon,
+                            contentDescription = if (iconOnly) item.label else null,
+                            tint = contentTint,
+                            modifier = Modifier
+                                .size(OneUiDimens.IconSize)
+                                .graphicsLayer {
+                                    val t = iconAnim.value
+                                    if (t == 1f) return@graphicsLayer
+                                    when (item.iconMotion) {
+                                        OneUiNavIconMotion.Rotate -> {
+                                            rotationZ = -90f * (1f - t)
+                                            val s = 0.85f + 0.15f * t
+                                            scaleX = s
+                                            scaleY = s
+                                        }
+                                        OneUiNavIconMotion.Ring -> {
+                                            transformOrigin = TransformOrigin(0.5f, 0.15f)
+                                            rotationZ = sin(t.coerceIn(0f, 1f) * 3f * PI.toFloat()) * (1f - t.coerceIn(0f, 1f)) * -20f
+                                            val s = 0.85f + 0.15f * t
+                                            scaleX = s
+                                            scaleY = s
+                                        }
+                                        OneUiNavIconMotion.Pop -> {
+                                            val s = 0.78f + 0.22f * t
+                                            scaleX = s
+                                            scaleY = s
+                                            translationY = -4.dp.toPx() * sin(t.coerceIn(0f, 1f) * PI.toFloat())
+                                        }
+                                        OneUiNavIconMotion.Tilt -> {
+                                            val arch = sin(t.coerceIn(0f, 1f) * PI.toFloat())
+                                            rotationZ = -20f * arch
+                                            val s = 1f + 0.12f * arch
+                                            scaleX = s
+                                            scaleY = s
+                                        }
+                                        OneUiNavIconMotion.DirectionalNudge -> {
+                                            translationX = -itemDir.floatValue * 6.dp.toPx() * (1f - t)
+                                            val s = 0.86f + 0.14f * t
+                                            scaleX = s
+                                            scaleY = s
+                                        }
                                     }
-                                    OneUiNavIconMotion.Ring -> {
-                                        transformOrigin = TransformOrigin(0.5f, 0.15f)
-                                        rotationZ = sin(t.coerceIn(0f, 1f) * 3f * PI.toFloat()) * (1f - t.coerceIn(0f, 1f)) * -16f
-                                    }
-                                    OneUiNavIconMotion.Pop -> {
-                                        val s = 0.88f + 0.12f * t
-                                        scaleX = s
-                                        scaleY = s
-                                        translationY = -2.dp.toPx() * sin(t.coerceIn(0f, 1f) * PI.toFloat())
-                                    }
-                                    OneUiNavIconMotion.Tilt -> {
-                                        val arch = sin(t.coerceIn(0f, 1f) * PI.toFloat())
-                                        rotationZ = -12f * arch
-                                        val s = 1f + 0.05f * arch
-                                        scaleX = s
-                                        scaleY = s
-                                    }
-                                    OneUiNavIconMotion.DirectionalNudge -> {
-                                        translationX = -itemDir.floatValue * 3.dp.toPx() * (1f - t)
-                                        val s = 0.90f + 0.10f * t
-                                        scaleX = s
-                                        scaleY = s
-                                    }
-                                }
-                            },
-                    )
-                    if (!iconOnly) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(item.label, style = OneUi.type.navLabel.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal), color = c.onSurface, maxLines = 1)
+                                },
+                        )
+                        if (!iconOnly) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                item.label,
+                                style = OneUi.type.navLabel.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal),
+                                color = contentTint,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

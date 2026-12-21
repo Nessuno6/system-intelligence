@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Home
@@ -139,7 +140,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
         OneUiNavItem(
             label = "Privacy",
             icon = rememberVectorPainter(Icons.Rounded.Security), // ONEUI-FALLBACK
-            iconMotion = OneUiNavIconMotion.DirectionalNudge,
+            iconMotion = OneUiNavIconMotion.Ring,
         ),
         OneUiNavItem(
             label = "Settings",
@@ -391,7 +392,47 @@ private fun HomeTab(
             }
         }
 
-        // 2. Recurring People & Faces (only people across multiple days or named)
+        // 2. First-setup Model Download ETA card (auto-hides once all models are downloaded)
+        if (state.modelDownloadPlan.needsDownload || state.isDownloadingModels) {
+            item {
+                OneUiSectionLabel("FIRST-TIME MODEL SETUP")
+                OneUiCardGroup {
+                    OneUiListRow(
+                        title = if (state.isDownloadingModels) "Downloading on-device models" else "Download AI models",
+                        value = if (state.isDownloadingModels) {
+                            state.modelDownloadStatus.ifBlank { "Downloading..." }
+                        } else {
+                            "Estimated time: ${IndexEstimator.formatDuration(state.modelDownloadPlan.estimatedDownloadMs)}"
+                        },
+                        summary = state.modelDownloadPlan.summaryText,
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.Download), // ONEUI-FALLBACK
+                        leadingCircleColor = c.accent,
+                        showDivider = false,
+                    )
+                    if (state.isDownloadingModels) {
+                        OneUiProgressBarSection(
+                            progress = state.modelDownloadProgress,
+                            leftLabel = state.modelDownloadStatus.ifBlank { "Downloading..." },
+                            rightLabel = state.modelDownloadProgress?.let { "${(it * 100).toInt()}%" } ?: "...",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            OneUiCapsuleButton(
+                                text = "Download Models (${state.modelDownloadPlan.estimatedSizeMb} MB)",
+                                onClick = { viewModel.downloadPendingModels() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Recurring People & Faces (only people across multiple days or named)
         item {
             OneUiSectionLabel("PEOPLE")
             PeopleStripCard(

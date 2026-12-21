@@ -26,6 +26,8 @@ import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
 import com.nessuno6.systemintelligence.indexer.IndexingProgress
 import com.nessuno6.systemintelligence.npu.EmbeddingStatus
+import com.nessuno6.systemintelligence.npu.ModelDownloadPlan
+import com.nessuno6.systemintelligence.npu.ModelSetupEstimator
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NpuInfo
@@ -56,6 +58,10 @@ data class MainUiState(
     val stats: IndexStats = IndexStats(),
     val npuInfo: NpuInfo = NpuAccelerator.detect(),
     val embeddingStatus: EmbeddingStatus = EmbeddingStatus(false, "Checking AICore NPU..."),
+    val modelDownloadPlan: ModelDownloadPlan = ModelDownloadPlan(),
+    val isDownloadingModels: Boolean = false,
+    val modelDownloadProgress: Float? = null,
+    val modelDownloadStatus: String = "",
     val progress: IndexingProgress = IndexingProgress(),
     val estimate: IndexEstimate = IndexEstimate(),
     val isCharging: Boolean = false,
@@ -169,7 +175,37 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     private fun probeNpuStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             val status = queryEngine.probeStatus()
-            _state.update { it.copy(embeddingStatus = status) }
+            val plan = ModelSetupEstimator.inspect(ctx)
+            _state.update { it.copy(embeddingStatus = status, modelDownloadPlan = plan) }
+        }
+    }
+
+    fun downloadPendingModels() {
+        if (_state.value.isDownloadingModels) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    isDownloadingModels = true,
+                    modelDownloadProgress = null,
+                    modelDownloadStatus = "Preparing model download...",
+                )
+            }
+            ModelSetupEstimator.downloadAllPending { prog, label ->
+                _state.update {
+                    it.copy(modelDownloadProgress = prog, modelDownloadStatus = label)
+                }
+            }
+            val updatedPlan = ModelSetupEstimator.inspect(ctx)
+            val updatedStatus = queryEngine.probeStatus()
+            _state.update {
+                it.copy(
+                    isDownloadingModels = false,
+                    modelDownloadProgress = null,
+                    modelDownloadStatus = "",
+                    modelDownloadPlan = updatedPlan,
+                    embeddingStatus = updatedStatus,
+                )
+            }
         }
     }
 
