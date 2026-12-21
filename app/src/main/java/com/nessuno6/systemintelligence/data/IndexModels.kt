@@ -67,6 +67,7 @@ data class PersonCluster(
     val relationship: String = "",
     val avatarScore: Float = 0f,
     val avatarLocked: Boolean = false,
+    val isHidden: Boolean = false,
 )
 
 data class ClientAppRecord(

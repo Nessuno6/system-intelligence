@@ -228,6 +228,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 onAddPhoto = { itemId -> viewModel.addPhotoToPerson(itemId, person.id) },
                 onSetCoverPhoto = { photoUri -> viewModel.setPersonCoverPhoto(person.id, photoUri) },
                 onMergeWithPerson = { otherId -> viewModel.mergePeople(sourcePersonId = otherId, targetPersonId = person.id) },
+                onHidePerson = { viewModel.setPersonHidden(person.id, true) },
             )
         }
 
@@ -588,6 +589,7 @@ private fun PeopleTab(
     var renamingPerson by remember { mutableStateOf<PersonCluster?>(null) }
     var draftName by remember { mutableStateOf("") }
     var draftRelationship by remember { mutableStateOf("") }
+    var showHiddenSection by remember { mutableStateOf(false) }
 
     OneUiHeroScaffold(
         title = "People",
@@ -762,6 +764,82 @@ private fun PeopleTab(
                     }
                     repeat(3 - rowPeople.size) {
                         Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        if (state.hiddenPeople.isNotEmpty()) {
+            item {
+                OneUiSectionLabel("HIDDEN FACES")
+                OneUiCardGroup {
+                    OneUiListRow(
+                        title = "Hidden people (${state.hiddenPeople.size})",
+                        summary = if (showHiddenSection) "Tap to collapse" else "Tap to view or unhide hidden faces",
+                        showDivider = showHiddenSection,
+                        onClick = { showHiddenSection = !showHiddenSection },
+                    )
+                    if (showHiddenSection) {
+                        state.hiddenPeople.forEachIndexed { idx, hidden ->
+                            val bmp = remember(hidden.id, hidden.avatarPath) {
+                                runCatching {
+                                    val f = File(hidden.avatarPath)
+                                    if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+                                }.getOrNull()
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .background(c.surfaceContainer),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp,
+                                            contentDescription = hidden.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Icon(Icons.Rounded.Face, null, tint = c.onSurfaceVariant, modifier = Modifier.size(22.dp)) // ONEUI-FALLBACK
+                                    }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = hidden.name,
+                                        style = OneUi.type.listPrimary,
+                                        color = c.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${hidden.photoCount} item(s)",
+                                        style = OneUi.type.listSecondary,
+                                        color = c.onSurfaceVariant,
+                                    )
+                                }
+                                OneUiTextButton("Unhide") {
+                                    viewModel.setPersonHidden(hidden.id, false)
+                                }
+                            }
+                            if (idx != state.hiddenPeople.lastIndex) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp)
+                                        .height(1.dp)
+                                        .background(c.divider),
+                                )
+                            }
+                        }
                     }
                 }
             }

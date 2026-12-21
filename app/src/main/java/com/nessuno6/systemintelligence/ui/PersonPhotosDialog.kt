@@ -81,11 +81,13 @@ fun PersonPhotosDialog(
     onAddPhoto: (itemId: String) -> Unit,
     onSetCoverPhoto: (photoUri: String) -> Unit,
     onMergeWithPerson: (otherPersonId: Long) -> Unit,
+    onHidePerson: () -> Unit,
 ) {
     val c = OneUi.colors
     // 0 = Matched Photos (remove), 1 = Choose Cover Pic, 2 = Add Photos, 3 = Merge Same Person
     var mode by remember { mutableStateOf(0) }
     var pendingMergePerson by remember { mutableStateOf<PersonCluster?>(null) }
+    var confirmHide by remember { mutableStateOf(false) }
     val avatarBmp = remember(person.id, person.avatarPath) {
         runCatching {
             val f = File(person.avatarPath)
@@ -191,6 +193,11 @@ fun PersonPhotosDialog(
                         onClick = { mode = 3 },
                     )
                 }
+                OneUiChip(
+                    text = "Hide",
+                    selected = false,
+                    onClick = { confirmHide = true },
+                )
             }
 
             Text(
@@ -322,6 +329,32 @@ fun PersonPhotosDialog(
             },
             dismissButton = {
                 OneUiTextButton("Cancel") { pendingMergePerson = null }
+            },
+        )
+    }
+    if (confirmHide) {
+        AlertDialog(
+            onDismissRequest = { confirmHide = false },
+            containerColor = c.surface,
+            shape = OneUiShapes.Panel,
+            title = {
+                Text("Hide ${person.name}?", style = OneUi.type.sectionHeader, color = c.onSurface)
+            },
+            text = {
+                Text(
+                    text = "This person won't appear in People anymore. You can unhide them anytime from the Hidden section in the People tab.",
+                    style = OneUi.type.body,
+                    color = c.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                OneUiTextButton("Hide") {
+                    confirmHide = false
+                    onHidePerson()
+                }
+            },
+            dismissButton = {
+                OneUiTextButton("Cancel") { confirmHide = false }
             },
         )
     }

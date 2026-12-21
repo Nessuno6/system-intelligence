@@ -79,6 +79,7 @@ class IndexDatabase private constructor(context: Context) :
                 relationship TEXT NOT NULL DEFAULT '',
                 avatar_score REAL NOT NULL DEFAULT 0,
                 avatar_locked INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
                 descriptor BLOB,
                 created_at_ms INTEGER NOT NULL DEFAULT 0
             )
@@ -184,6 +185,9 @@ class IndexDatabase private constructor(context: Context) :
             runCatching { db.execSQL("ALTER TABLE people ADD COLUMN relationship TEXT NOT NULL DEFAULT ''") }
             runCatching { db.execSQL("ALTER TABLE people ADD COLUMN avatar_score REAL NOT NULL DEFAULT 0") }
             runCatching { db.execSQL("ALTER TABLE people ADD COLUMN avatar_locked INTEGER NOT NULL DEFAULT 0") }
+        }
+        if (oldVersion < 9) {
+            runCatching { db.execSQL("ALTER TABLE people ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0") }
         }
     }
 
@@ -692,6 +696,7 @@ class IndexDatabase private constructor(context: Context) :
                 p.relationship,
                 p.avatar_score,
                 p.avatar_locked,
+                p.is_hidden,
                 p.descriptor,
                 COUNT(f.item_id) AS cnt,
                 COUNT(DISTINCT date(i.timestamp_ms / 1000, 'unixepoch', 'localtime')) AS distinct_days
@@ -704,7 +709,7 @@ class IndexDatabase private constructor(context: Context) :
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                val descBytes = c.getBlob(8)
+                val descBytes = c.getBlob(9)
                 val cluster = PersonCluster(
                     id = c.getLong(0),
                     name = c.getString(1),
@@ -714,8 +719,9 @@ class IndexDatabase private constructor(context: Context) :
                     relationship = c.getString(5).orEmpty(),
                     avatarScore = c.getFloat(6),
                     avatarLocked = c.getInt(7) != 0,
-                    photoCount = c.getInt(9),
-                    distinctDays = c.getInt(10),
+                    isHidden = c.getInt(8) != 0,
+                    photoCount = c.getInt(10),
+                    distinctDays = c.getInt(11),
                 )
                 out += cluster to descBytes?.let(::bytesToFloatArray)
             }
@@ -724,17 +730,31 @@ class IndexDatabase private constructor(context: Context) :
     }
 
     /**
-     * Returns People sorted by most photo appearances.
-     * By default excludes unnamed people who only appear on a single calendar day
-     * (e.g., one-off birthday party guests or background strangers).
+     * Returns People sorted with named people first, then by most photo appearances.
+     * Excludes hidden people by default, and excludes unnamed single-day people unless enabled.
      */
-    fun getPeople(includeSingleDayUnnamed: Boolean = false): List<PersonCluster> {
+    fun getPeople(
+        includeSingleDayUnnamed: Boolean = false,
+        includeHidden: Boolean = false,
+    ): List<PersonCluster> {
         val all = getAllPeopleWithDescriptors().map { it.first }
-        return if (includeSingleDayUnnamed) {
-            all
-        } else {
-            all.filter { it.isNamed || it.distinctDays >= 2 }
+        return all.filter { person ->
+            (includeHidden || !person.isHidden) &&
+                (includeSingleDayUnnamed || person.isNamed || person.distinctDays >= 2)
         }
+    }
+
+    fun getHiddenPeople(): List<PersonCluster> {
+        return getAllPeopleWithDescriptors()
+            .map { it.first }
+            .filter { it.isHidden }
+    }
+
+    fun setPersonHidden(personId: Long, hidden: Boolean) {
+        val cv = ContentValues().apply {
+            put("is_hidden", if (hidden) 1 else 0)
+        }
+        writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
     }
 
     /**
@@ -1223,7 +1243,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 8
+        private const val DB_VERSION = 9
 
         @Volatile
         private var instance: IndexDatabase? = null

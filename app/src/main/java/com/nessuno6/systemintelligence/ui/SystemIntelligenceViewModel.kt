@@ -84,6 +84,7 @@ data class MainUiState(
     val appLockEnabled: Boolean = false,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val people: List<PersonCluster> = emptyList(),
+    val hiddenPeople: List<PersonCluster> = emptyList(),
     val faceScannedMediaCount: Int = 0,
     val totalFaceScanMediaCount: Int = 0,
     val contacts: List<IndexedItem> = emptyList(),
@@ -134,6 +135,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val runs = db.getRecentRuns(8)
             val clients = loadClientApps()
             val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
+            val hiddenPeople = db.getHiddenPeople()
             val faceScanned = db.countFaceScannedMedia()
             val totalFaceMedia = db.countTotalFaceScanMedia()
             val contacts = db.getIndexedContacts(500)
@@ -149,6 +151,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     recentRuns = runs,
                     clientApps = clients,
                     people = people,
+                    hiddenPeople = hiddenPeople,
                     faceScannedMediaCount = faceScanned,
                     totalFaceScanMediaCount = totalFaceMedia,
                     contacts = contacts,
@@ -324,6 +327,24 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
             val updatedPerson = people.firstOrNull { it.id == personId }
             _state.update { it.copy(people = people, inspectingPerson = updatedPerson) }
+        }
+    }
+
+    fun setPersonHidden(personId: Long, hidden: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setPersonHidden(personId, hidden)
+            val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
+            val hiddenPeople = db.getHiddenPeople()
+            _state.update { cur ->
+                val closeInspecting = hidden && cur.inspectingPerson?.id == personId
+                cur.copy(
+                    people = people,
+                    hiddenPeople = hiddenPeople,
+                    inspectingPerson = if (closeInspecting) null else cur.inspectingPerson,
+                    inspectingPersonPhotos = if (closeInspecting) emptyList() else cur.inspectingPersonPhotos,
+                    candidatePhotosToAdd = if (closeInspecting) emptyList() else cur.candidatePhotosToAdd,
+                )
+            }
         }
     }
 
