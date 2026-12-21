@@ -89,6 +89,7 @@ object IndexingCoordinator {
         )
 
         try {
+            val runFacesAll = onlySource == "faces_all"
             val runPhotos = (onlySource == null && prefs.indexPhotosVideos) || onlySource == "photos"
             val runFiles = (onlySource == null && prefs.indexFilesDocs) || onlySource == "files"
             val runApps = (onlySource == null && prefs.indexApps) || onlySource == "apps"
@@ -159,9 +160,23 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(canContinue)
             }
 
-            // High-precision ArcFace ResNet-50 (512-dim) face recognition backfill for BOTH photos and videos
-            if (runPhotos && prefs.enableFaceDetection && canContinue()) {
-                val pendingMedia = db.getMediaNeedingFaceScan(limit = 250)
+            // High-precision ArcFace ResNet-50 (512-dim) face recognition for photos & videos
+            if ((runFacesAll || (runPhotos && prefs.enableFaceDetection)) && canContinue()) {
+                // Ensure MediaStore photos & videos exist in DB first if user tapped Index All People on an empty DB
+                if (runFacesAll && db.countTotalFaceScanMedia() == 0) {
+                    PhotoVideoIndexer(appCtx, db).indexAll(
+                        enableOcr = false,
+                        enableFaces = false,
+                        shouldContinue = canContinue,
+                    ) { msg -> updateProgress(msg, totalScanned, totalEmbedded) }
+                }
+
+                val totalMedia = db.countTotalFaceScanMedia().coerceAtLeast(1)
+                var alreadyDone = db.countFaceScannedMedia()
+                val batchLimit = if (runFacesAll) Int.MAX_VALUE else 250
+                var processedThisRun = 0
+                val faceStartMs = System.currentTimeMillis()
+
                 ArcFaceEngine(appCtx).use { arcFace ->
                     val arcReady = arcFace.ensureReady()
                     val fallbackFaceNet = if (!arcReady) MobileFaceNetEngine(appCtx).also { it.ensureReady() } else null
@@ -169,13 +184,12 @@ object IndexingCoordinator {
                         val activeLabel = if (arcReady) arcFace.backendLabel else (fallbackFaceNet?.backendLabel ?: "Face Recognition")
                         FaceIndexer(appCtx, db, arcFace.takeIf { arcReady }, fallbackFaceNet).use { faceIndexer ->
                             faceIndexer.repairEmptyAvatars()
-                            if (pendingMedia.isNotEmpty()) {
-                                updateProgress(
-                                    "$activeLabel: scanning ${pendingMedia.size} photos & videos...",
-                                    totalScanned,
-                                    totalEmbedded,
-                                )
-                                for ((idx, entry) in pendingMedia.withIndex()) {
+                            while (processedThisRun < batchLimit && canContinue()) {
+                                val chunkSize = if (runFacesAll) 100 else (batchLimit - processedThisRun).coerceAtMost(100)
+                                val pendingMedia = db.getMediaNeedingFaceScan(limit = chunkSize)
+                                if (pendingMedia.isEmpty()) break
+
+                                for (entry in pendingMedia) {
                                     if (!canContinue()) break
                                     val (itemId, mediaType, uriStr) = entry
                                     val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
@@ -188,11 +202,7 @@ object IndexingCoordinator {
                                                     val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                                                         ?.toLongOrNull() ?: 0L
                                                     val sampleTimesUs = if (durMs > 1500L) {
-                                                        listOf(
-                                                            (durMs * 150L),  // 15%
-                                                            (durMs * 450L),  // 45%
-                                                            (durMs * 750L),  // 75%
-                                                        )
+                                                        listOf(durMs * 150L, durMs * 450L, durMs * 750L)
                                                     } else {
                                                         listOf(0L)
                                                     }
@@ -230,11 +240,22 @@ object IndexingCoordinator {
                                         }
                                     }
                                     db.markPhotoFaceScanned(itemId)
-                                    if ((idx + 1) % 10 == 0 || idx == pendingMedia.lastIndex) {
-                                        updateProgress(
-                                            "$activeLabel: ${idx + 1}/${pendingMedia.size} media",
-                                            totalScanned,
-                                            totalEmbedded,
+                                    processedThisRun++
+                                    alreadyDone++
+                                    totalScanned++
+
+                                    if (processedThisRun % 3 == 0 || alreadyDone >= totalMedia) {
+                                        val elapsed = (System.currentTimeMillis() - faceStartMs).coerceAtLeast(1L)
+                                        val remaining = (totalMedia - alreadyDone).coerceAtLeast(0)
+                                        val etaMs = (elapsed.toDouble() / processedThisRun * remaining).toLong()
+                                        val frac = (alreadyDone.toFloat() / totalMedia.toFloat()).coerceIn(0.01f, 0.99f)
+                                        _progress.value = IndexingProgress(
+                                            isRunning = true,
+                                            phase = "$activeLabel • $alreadyDone / $totalMedia",
+                                            itemsScanned = alreadyDone,
+                                            embeddingsGenerated = totalEmbedded,
+                                            progressFraction = frac,
+                                            estimatedRemainingMs = etaMs,
                                         )
                                     }
                                 }
@@ -246,8 +267,8 @@ object IndexingCoordinator {
                 }
             }
 
-            // Generate concise short descriptions for files & photos (for Wayfinder / client apps)
-            if (canContinue()) {
+            // Skip descriptions & NPU text embeddings when user specifically tapped "Index All People"
+            if (!runFacesAll && canContinue()) {
                 val undescribed = db.getItemsNeedingDescriptions(limit = 150)
                 if (undescribed.isNotEmpty()) {
                     updateProgress("Generating file descriptions (${undescribed.size} items)...", totalScanned, totalEmbedded)
@@ -264,7 +285,7 @@ object IndexingCoordinator {
                 }
             }
 
-            if (prefs.enableNpuEmbeddings && canContinue()) {
+            if (!runFacesAll && prefs.enableNpuEmbeddings && canContinue()) {
                 updateProgress("Warming up ${npuInfo.vendor.displayName}...", totalScanned, totalEmbedded)
                 NpuEmbeddingEngine(appCtx).use { engine ->
                     val embStatus = engine.acquireReady()

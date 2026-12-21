@@ -83,6 +83,8 @@ data class MainUiState(
     val appLockEnabled: Boolean = false,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val people: List<PersonCluster> = emptyList(),
+    val faceScannedMediaCount: Int = 0,
+    val totalFaceScanMediaCount: Int = 0,
     val contacts: List<IndexedItem> = emptyList(),
     val selectedPersonId: Long? = null,
     val inspectingPerson: PersonCluster? = null,
@@ -131,6 +133,8 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val runs = db.getRecentRuns(8)
             val clients = loadClientApps()
             val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
+            val faceScanned = db.countFaceScannedMedia()
+            val totalFaceMedia = db.countTotalFaceScanMedia()
             val contacts = db.getIndexedContacts(500)
             val perms = readPermissions()
             val estimate = IndexEstimator.estimate(ctx, db, prefs, _state.value.npuInfo)
@@ -144,6 +148,8 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     recentRuns = runs,
                     clientApps = clients,
                     people = people,
+                    faceScannedMediaCount = faceScanned,
+                    totalFaceScanMediaCount = totalFaceMedia,
                     contacts = contacts,
                     permissions = perms,
                     isCharging = charging,

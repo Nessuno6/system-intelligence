@@ -868,6 +868,24 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("face_scanned_photos", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
+    fun countTotalFaceScanMedia(): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM indexed_items WHERE type IN ('PHOTO', 'VIDEO') AND uri != ''",
+            null,
+        ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
+    }
+
+    fun countFaceScannedMedia(): Int {
+        readableDatabase.rawQuery(
+            """
+            SELECT COUNT(*) FROM face_scanned_photos s
+            JOIN indexed_items i ON i.id = s.item_id
+            WHERE i.type IN ('PHOTO', 'VIDEO')
+            """.trimIndent(),
+            null,
+        ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
+    }
+
     fun getMediaNeedingFaceScan(limit: Int = 250): List<Triple<String, IndexedType, String>> {
         val out = mutableListOf<Triple<String, IndexedType, String>>()
         readableDatabase.rawQuery(

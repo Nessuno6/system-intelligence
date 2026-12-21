@@ -603,23 +603,71 @@ private fun PeopleTab(
         hazeState = hazeState,
         bottomBar = bottomBar,
     ) {
+        // Dedicated People & Faces full-library indexing card with live progress bar
+        item {
+            OneUiCardGroup {
+                val scanned = state.faceScannedMediaCount
+                val total = state.totalFaceScanMediaCount
+                val staticFrac = if (total > 0) (scanned.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                val activeFrac = if (state.progress.isRunning) state.progress.progressFraction else staticFrac
+                val isComplete = total > 0 && scanned >= total && !state.progress.isRunning
+
+                OneUiListRow(
+                    title = when {
+                        state.progress.isRunning -> "Indexing people in photos & videos"
+                        isComplete -> "All photos & videos scanned"
+                        else -> "Index all people in photos"
+                    },
+                    summary = when {
+                        state.progress.isRunning -> {
+                            val eta = state.progress.estimatedRemainingMs?.let { " • ~${IndexEstimator.formatDuration(it)} left" }.orEmpty()
+                            "${state.progress.phase}$eta"
+                        }
+                        total > 0 -> "$scanned of $total photos & videos scanned"
+                        else -> "Scan your entire photo & video library to group faces"
+                    },
+                    leadingIcon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
+                    leadingCircleColor = if (isComplete) c.positive else c.accent,
+                    showDivider = false,
+                )
+
+                OneUiProgressBarSection(
+                    progress = activeFrac,
+                    leftLabel = if (state.progress.isRunning) "Scanning faces..." else "Face scan progress",
+                    rightLabel = activeFrac?.let { "${(it * 100).toInt()}%" } ?: "...",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (state.progress.isRunning) {
+                        OneUiCapsuleButton(
+                            text = "Stop Indexing",
+                            onClick = { viewModel.stopIndexing() },
+                        )
+                    } else {
+                        OneUiCapsuleButton(
+                            text = if (isComplete) "Scan New Photos" else "Index All People",
+                            onClick = { viewModel.triggerManualIndex("faces_all") },
+                        )
+                    }
+                }
+            }
+        }
+
         if (state.people.isEmpty()) {
             item {
+                OneUiSectionLabel("RECURRING PEOPLE")
                 OneUiCardGroup {
                     OneUiListRow(
                         title = "No recurring people yet",
                         summary = "People who appear in photos or videos across at least 2 different days will show up here automatically.",
-                        leadingIcon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
-                        leadingCircleColor = c.accent,
                         showDivider = false,
                     )
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        OneUiCapsuleButton(
-                            text = if (state.progress.isRunning) "Scanning..." else "Scan Photos & Videos",
-                            enabled = !state.progress.isRunning,
-                            onClick = { viewModel.triggerManualIndex("photos") },
-                        )
-                    }
                 }
             }
         } else {
