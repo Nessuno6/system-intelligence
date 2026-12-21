@@ -55,6 +55,14 @@ data class IndexStats(
     val activeEmbeddingDim: Int = 0,
 )
 
+data class PersonCluster(
+    val id: Long,
+    val name: String,
+    val avatarPath: String,
+    val photoCount: Int,
+    val isNamed: Boolean,
+)
+
 data class ClientAppRecord(
     val packageName: String,
     val appLabel: String,
@@ -110,6 +118,19 @@ class IndexPreferences(context: Context) {
     var enablePhotoOcr: Boolean
         get() = prefs.getBoolean("enable_photo_ocr", true)
         set(value) = prefs.edit().putBoolean("enable_photo_ocr", value).apply()
+
+    var enableFaceDetection: Boolean
+        get() = prefs.getBoolean("enable_face_detection", true)
+        set(value) = prefs.edit().putBoolean("enable_face_detection", value).apply()
+
+    // Zero-Trust Security: ON by default so NO external app can access indexed files
+    var lockExternalAccess: Boolean
+        get() = prefs.getBoolean("lock_external_access", true)
+        set(value) = prefs.edit().putBoolean("lock_external_access", value).apply()
+
+    var screenPrivacyLock: Boolean
+        get() = prefs.getBoolean("screen_privacy_lock", false)
+        set(value) = prefs.edit().putBoolean("screen_privacy_lock", value).apply()
 
     var activeModelSignature: String
         get() = prefs.getString("active_model_signature", "").orEmpty()

@@ -44,12 +44,13 @@ class PhotoVideoIndexer(
 
     suspend fun indexAll(
         enableOcr: Boolean,
+        enableFaces: Boolean = true,
         shouldContinue: () -> Boolean,
         onProgress: (String) -> Unit,
     ): Int {
         var scanned = 0
         if (hasImagesPermission) {
-            scanned += indexPhotos(enableOcr, shouldContinue, onProgress)
+            scanned += indexPhotos(enableOcr, enableFaces, shouldContinue, onProgress)
         }
         if (hasVideosPermission && shouldContinue()) {
             scanned += indexVideos(shouldContinue, onProgress)
@@ -59,6 +60,7 @@ class PhotoVideoIndexer(
 
     private suspend fun indexPhotos(
         enableOcr: Boolean,
+        enableFaces: Boolean,
         shouldContinue: () -> Boolean,
         onProgress: (String) -> Unit,
     ): Int {
@@ -79,8 +81,9 @@ class PhotoVideoIndexer(
         }.toTypedArray()
 
         val recognizer = if (enableOcr) TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) else null
+        val faceIndexer = if (enableFaces) FaceIndexer(context, db) else null
         var scanned = 0
-        var ocrCount = 0
+        var visionCount = 0
         val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
         try {
@@ -120,11 +123,25 @@ class PhotoVideoIndexer(
                     val uri = ContentUris.withAppendedId(collection, mediaId)
 
                     val (lat, lng, camera) = readExif(uri)
-                    val ocrText = if (recognizer != null && ocrCount < MAX_OCR_PER_RUN) {
-                        ocrCount++
-                        extractOcrText(recognizer, uri)
-                    } else {
-                        ""
+                    var ocrText = ""
+                    var peopleNames = emptyList<String>()
+                    if ((recognizer != null || faceIndexer != null) && visionCount < MAX_VISION_PER_RUN) {
+                        visionCount++
+                        val bmp = decodeBoundedBitmap(uri)
+                        if (bmp != null) {
+                            try {
+                                if (recognizer != null) {
+                                    ocrText = runCatching {
+                                        recognizer.process(InputImage.fromBitmap(bmp, 0)).await().text.trim().take(2000)
+                                    }.getOrDefault("")
+                                }
+                                if (faceIndexer != null) {
+                                    peopleNames = faceIndexer.indexFacesInBitmap(itemId, bmp)
+                                }
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
                     }
 
                     val dateLabel = dateFmt.format(Date(taken))
@@ -134,7 +151,7 @@ class PhotoVideoIndexer(
                         camera.takeIf { it.isNotBlank() },
                     ).joinToString(" • ")
 
-                    val tags = buildList {
+                    val baseTags = buildList {
                         add("photo")
                         if (bucket.isNotBlank()) add(bucket)
                         if (camera.isNotBlank()) add(camera)
@@ -146,6 +163,11 @@ class PhotoVideoIndexer(
                         if (lat != null && lng != null) add("geotagged")
                         add(dateLabel)
                     }.joinToString(" ")
+                    val tags = if (peopleNames.isNotEmpty()) {
+                        "$baseTags | people: ${peopleNames.joinToString(", ")}"
+                    } else {
+                        baseTags
+                    }
 
                     db.upsertItem(
                         IndexedItem(
@@ -173,6 +195,7 @@ class PhotoVideoIndexer(
             }
         } finally {
             recognizer?.close()
+            faceIndexer?.close()
         }
 
         if (shouldContinue()) {
@@ -290,31 +313,22 @@ class PhotoVideoIndexer(
         }.getOrDefault(Triple(null, null, ""))
     }
 
-    private suspend fun extractOcrText(
-        recognizer: com.google.mlkit.vision.text.TextRecognizer,
-        uri: Uri,
-    ): String {
+    private fun decodeBoundedBitmap(uri: Uri): android.graphics.Bitmap? {
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             var sample = 1
-            while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) {
+            while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bmp = context.contentResolver.openInputStream(uri)?.use {
+            context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
-            } ?: return ""
-            try {
-                val result = recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
-                result.text.trim().take(2000)
-            } finally {
-                bmp.recycle()
             }
-        }.getOrDefault("")
+        }.getOrNull()
     }
 
     companion object {
-        private const val MAX_OCR_PER_RUN = 150
+        private const val MAX_VISION_PER_RUN = 150
     }
 }

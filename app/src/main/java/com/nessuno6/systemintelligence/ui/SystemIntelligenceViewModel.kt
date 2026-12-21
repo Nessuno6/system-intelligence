@@ -18,6 +18,7 @@ import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexRunRecord
 import com.nessuno6.systemintelligence.data.IndexStats
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.IndexEstimate
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
@@ -66,7 +67,12 @@ data class MainUiState(
     val indexNotificationsCalendar: Boolean = true,
     val enableNpuEmbeddings: Boolean = true,
     val enablePhotoOcr: Boolean = true,
+    val enableFaceDetection: Boolean = true,
+    val lockExternalAccess: Boolean = true,
+    val screenPrivacyLock: Boolean = false,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val people: List<PersonCluster> = emptyList(),
+    val selectedPersonId: Long? = null,
     val searchQuery: String = "",
     val searchTypeFilter: IndexedType? = null,
     val searchResults: List<SearchHit> = emptyList(),
@@ -109,6 +115,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val stats = db.getStats(prefs)
             val runs = db.getRecentRuns(8)
             val clients = loadClientApps()
+            val people = db.getPeople()
             val perms = readPermissions()
             val estimate = IndexEstimator.estimate(ctx, db, prefs, _state.value.npuInfo)
             val charging = NighttimeScheduler.isCharging(ctx)
@@ -120,6 +127,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     estimate = estimate,
                     recentRuns = runs,
                     clientApps = clients,
+                    people = people,
                     permissions = perms,
                     isCharging = charging,
                     isNightWindow = night,
@@ -131,6 +139,9 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     indexNotificationsCalendar = prefs.indexNotificationsCalendar,
                     enableNpuEmbeddings = prefs.enableNpuEmbeddings,
                     enablePhotoOcr = prefs.enablePhotoOcr,
+                    enableFaceDetection = prefs.enableFaceDetection,
+                    lockExternalAccess = prefs.lockExternalAccess,
+                    screenPrivacyLock = prefs.screenPrivacyLock,
                 )
             }
             if (_state.value.searchQuery.isBlank()) {
@@ -152,13 +163,34 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onSearchQueryChanged(query: String) {
-        _state.update { it.copy(searchQuery = query) }
+        _state.update { it.copy(searchQuery = query, selectedPersonId = null) }
         runSearchDebounced()
     }
 
     fun onSearchTypeSelected(type: IndexedType?) {
-        _state.update { it.copy(searchTypeFilter = type) }
+        _state.update { it.copy(searchTypeFilter = type, selectedPersonId = null) }
         runSearchDebounced()
+    }
+
+    fun selectPersonForSearch(person: PersonCluster) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val photos = db.getPhotosForPerson(person.id, limit = 80)
+            _state.update {
+                it.copy(
+                    selectedPersonId = person.id,
+                    searchQuery = if (person.isNamed) person.name else "",
+                    searchTypeFilter = IndexedType.PHOTO,
+                    searchResults = photos.map { item -> SearchHit(item, 1.0, "face") },
+                )
+            }
+        }
+    }
+
+    fun renamePerson(personId: Long, newName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.renamePerson(personId, newName)
+            refreshAll()
+        }
     }
 
     private fun runSearchDebounced() {
@@ -220,6 +252,9 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             "notif" -> prefs.indexNotificationsCalendar = enabled
             "npu" -> prefs.enableNpuEmbeddings = enabled
             "ocr" -> prefs.enablePhotoOcr = enabled
+            "faces" -> prefs.enableFaceDetection = enabled
+            "lock_external" -> prefs.lockExternalAccess = enabled
+            "screen_privacy" -> prefs.screenPrivacyLock = enabled
         }
         refreshAll()
     }
@@ -360,7 +395,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                 found[pi.packageName] = ClientAppRecord(
                     packageName = pi.packageName,
                     appLabel = label,
-                    allowed = rec?.first ?: true,
+                    allowed = rec?.first ?: false,
                     hasSystemPermission = sysGranted,
                     queryCount = rec?.second ?: 0,
                     lastQueryMs = rec?.third ?: 0L,

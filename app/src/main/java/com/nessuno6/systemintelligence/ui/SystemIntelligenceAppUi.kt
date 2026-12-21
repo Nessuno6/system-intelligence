@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,7 +15,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,8 +50,11 @@ import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Notifications
@@ -60,13 +66,16 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -75,16 +84,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nessuno6.systemintelligence.BuildConfig
 import com.nessuno6.systemintelligence.R
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiAction
@@ -384,6 +397,16 @@ private fun OverviewTab(
         }
 
         item {
+            OneUiSectionLabel("PEOPLE & FACES (${state.people.size})")
+            PeopleStripCard(
+                people = state.people,
+                selectedPersonId = state.selectedPersonId,
+                onSelectPerson = { viewModel.selectPersonForSearch(it) },
+                onRenamePerson = { id, name -> viewModel.renamePerson(id, name) },
+            )
+        }
+
+        item {
             OneUiSectionLabel("INDEXED SOURCES")
             OneUiCardGroup {
                 val counts = state.stats.countsByType
@@ -503,6 +526,18 @@ private fun SearchTab(
                 Spacer(Modifier.height(8.dp))
             }
 
+            if (state.people.isNotEmpty()) {
+                item {
+                    PeopleStripCard(
+                        people = state.people,
+                        selectedPersonId = state.selectedPersonId,
+                        onSelectPerson = { viewModel.selectPersonForSearch(it) },
+                        onRenamePerson = { id, name -> viewModel.renamePerson(id, name) },
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+
             if (state.searchResults.isEmpty()) {
                 item {
                     OneUiCardGroup {
@@ -523,6 +558,7 @@ private fun SearchTab(
                         state.searchResults.forEachIndexed { idx, hit ->
                             val item = hit.item
                             val badge = when (hit.matchSource) {
+                                "face" -> "Face Match"
                                 "hybrid" -> "NPU + Keyword"
                                 "semantic" -> "NPU Semantic"
                                 "keyword" -> "Keyword"
@@ -644,6 +680,31 @@ private fun ConnectedAppsTab(
         bottomBar = bottomBar,
     ) {
         item {
+            OneUiSectionLabel("ZERO-TRUST INDEX LOCK")
+            OneUiCardGroup {
+                OneUiListRow(
+                    title = "Lock Index (Block All Apps)",
+                    value = if (state.lockExternalAccess) {
+                        "LOCKED • No external app can access indexed files"
+                    } else {
+                        "UNLOCKED • Only approved apps below can query"
+                    },
+                    summary = "Zero-trust default-deny: even apps holding ACCESS_INDEXED_FILES are blocked unless unlocked AND explicitly approved below. Cloud backup and cleartext traffic are permanently disabled.",
+                    leadingIcon = rememberVectorPainter(Icons.Rounded.Lock), // ONEUI-FALLBACK
+                    leadingCircleColor = if (state.lockExternalAccess) c.positive else c.warning,
+                    showDivider = false,
+                    trailing = {
+                        Switch(
+                            checked = state.lockExternalAccess,
+                            onCheckedChange = { viewModel.setSourceEnabled("lock_external", it) },
+                            colors = SwitchDefaults.colors(checkedTrackColor = c.positive),
+                        )
+                    },
+                )
+            }
+        }
+
+        item {
             OneUiSectionLabel("CUSTOM PERMISSION")
             OneUiCardGroup {
                 OneUiListRow(
@@ -756,6 +817,9 @@ private fun SettingsTab(
                 ToggleRow("On-device Photo OCR", "Extract text from screenshots & documents", state.enablePhotoOcr) {
                     viewModel.setSourceEnabled("ocr", it)
                 }
+                ToggleRow("On-device Face Detection", "Detect & cluster faces in Gallery photos for People search", state.enableFaceDetection) {
+                    viewModel.setSourceEnabled("faces", it)
+                }
                 ToggleRow("Files & Documents", "PDF, Markdown, text, code & Office XML", state.indexFilesDocs) {
                     viewModel.setSourceEnabled("files", it)
                 }
@@ -775,6 +839,27 @@ private fun SettingsTab(
                 }
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     OneUiTextButton("Rebuild NPU Vector Index") { viewModel.clearVectorsAndReindex() }
+                }
+            }
+        }
+
+        item {
+            OneUiSectionLabel("SECURITY & PRIVACY")
+            OneUiCardGroup {
+                ToggleRow(
+                    title = "Lock External App Access",
+                    summary = "Block all external apps from querying System Intelligence",
+                    checked = state.lockExternalAccess,
+                ) {
+                    viewModel.setSourceEnabled("lock_external", it)
+                }
+                ToggleRow(
+                    title = "Block Screenshots (FLAG_SECURE)",
+                    summary = "Prevent screenshots and screen recording inside System Intelligence",
+                    checked = state.screenPrivacyLock,
+                    showDivider = false,
+                ) {
+                    viewModel.setSourceEnabled("screen_privacy", it)
                 }
             }
         }
@@ -906,7 +991,7 @@ private fun OneUiProgressBar(
                 initialValue = -0.35f,
                 targetValue = 1.0f,
                 animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 1200, easing = OneUiEasing.Default),
+                    animation = tween(durationMillis = OneUiDuration.Default, easing = OneUiEasing.Default),
                     repeatMode = RepeatMode.Restart,
                 ),
                 label = "oneui_progress_slide",
@@ -922,6 +1007,148 @@ private fun OneUiProgressBar(
                     .background(c.accent),
             )
         }
+    }
+}
+
+@Composable
+private fun PeopleStripCard(
+    people: List<PersonCluster>,
+    selectedPersonId: Long?,
+    onSelectPerson: (PersonCluster) -> Unit,
+    onRenamePerson: (Long, String) -> Unit,
+) {
+    val c = OneUi.colors
+    var renamingPerson by remember { mutableStateOf<PersonCluster?>(null) }
+    var draftName by remember { mutableStateOf("") }
+
+    OneUiCardGroup {
+        if (people.isEmpty()) {
+            OneUiListRow(
+                title = "No faces indexed yet",
+                summary = "Run an index scan to detect faces in your Gallery photos. Tap any face to link their name so you can search for them.",
+                leadingIcon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
+                leadingCircleColor = c.accent,
+                showDivider = false,
+            )
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                people.forEach { person ->
+                    val isSelected = person.id == selectedPersonId
+                    val bmp = remember(person.avatarPath) {
+                        runCatching { BitmapFactory.decodeFile(person.avatarPath)?.asImageBitmap() }.getOrNull()
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .width(74.dp)
+                            .clip(OneUiShapes.TileSmall)
+                            .recoilClickable(RecoilKind.Button, OneUiShapes.TileSmall) {
+                                if (!person.isNamed) {
+                                    renamingPerson = person
+                                    draftName = ""
+                                } else {
+                                    onSelectPerson(person)
+                                }
+                            }
+                            .padding(vertical = 4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(c.surfaceContainer)
+                                .then(
+                                    if (isSelected) Modifier.border(2.dp, c.accent, CircleShape) else Modifier,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = person.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Face, null, tint = c.onSurfaceVariant, modifier = Modifier.size(28.dp)) // ONEUI-FALLBACK
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = person.name,
+                            style = OneUi.type.caption,
+                            color = if (person.isNamed) c.onSurface else c.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .recoilClickable(RecoilKind.Button, CircleShape) {
+                                    renamingPerson = person
+                                    draftName = if (person.isNamed) person.name else ""
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "${person.photoCount} • Name",
+                                style = OneUi.type.navLabel,
+                                color = c.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            Icon(Icons.Rounded.Edit, null, tint = c.onSurfaceVariant, modifier = Modifier.size(10.dp)) // ONEUI-FALLBACK
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    renamingPerson?.let { person ->
+        AlertDialog(
+            onDismissRequest = { renamingPerson = null },
+            containerColor = c.surface,
+            shape = OneUiShapes.Panel,
+            title = {
+                Text("Link name to face", style = OneUi.type.sectionHeader, color = c.onSurface)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Searching this name will find all ${person.photoCount} photo(s) linked to this face.",
+                        style = OneUi.type.listSecondary,
+                        color = c.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        singleLine = true,
+                        placeholder = { Text("Enter person's name") },
+                    )
+                }
+            },
+            confirmButton = {
+                OneUiTextButton("Save") {
+                    if (draftName.isNotBlank()) {
+                        onRenamePerson(person.id, draftName)
+                    }
+                    renamingPerson = null
+                }
+            },
+            dismissButton = {
+                OneUiTextButton("Cancel") { renamingPerson = null }
+            },
+        )
     }
 }
 

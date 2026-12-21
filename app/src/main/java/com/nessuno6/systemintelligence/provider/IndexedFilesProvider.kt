@@ -6,6 +6,7 @@ import android.content.UriMatcher
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Binder
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
@@ -45,10 +46,25 @@ class IndexedFilesProvider : ContentProvider() {
         val db = IndexDatabase.getInstance(ctx)
         val prefs = IndexPreferences(ctx)
 
-        val caller = callingPackage
-        if (!caller.isNullOrBlank() && caller != ctx.packageName) {
+        val callerUid = Binder.getCallingUid()
+        val myUid = android.os.Process.myUid()
+        if (callerUid != myUid) {
+            // Zero-Trust Security Gate:
+            // 1. Verify calling package against Binder UID (prevents package spoofing)
+            val uidPackages = ctx.packageManager.getPackagesForUid(callerUid)?.toSet().orEmpty()
+            val caller = callingPackage?.takeIf { it in uidPackages } ?: uidPackages.firstOrNull()
+                ?: throw SecurityException("Unable to verify caller identity")
+
+            // 2. Global Lock (ON by default): blocks ALL external apps regardless of Android permission
+            if (prefs.lockExternalAccess) {
+                db.recordBlockedAttempt(caller)
+                throw SecurityException("System Intelligence index is locked: external app access is disabled")
+            }
+
+            // 3. Explicit per-app opt-in allowlist (Default-Deny)
             if (!db.isClientAllowed(caller)) {
-                throw SecurityException("Access to System Intelligence indexed files was revoked for $caller")
+                db.recordBlockedAttempt(caller)
+                throw SecurityException("Access to System Intelligence indexed files is not approved for $caller")
             }
             db.recordClientQuery(caller)
         }

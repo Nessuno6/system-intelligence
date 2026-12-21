@@ -60,12 +60,39 @@ class IndexDatabase private constructor(context: Context) :
             """
             CREATE TABLE client_apps (
                 package_name TEXT PRIMARY KEY,
-                allowed INTEGER NOT NULL DEFAULT 1,
+                allowed INTEGER NOT NULL DEFAULT 0,
                 query_count INTEGER NOT NULL DEFAULT 0,
                 last_query_ms INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
+
+        db.execSQL(
+            """
+            CREATE TABLE people (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                is_named INTEGER NOT NULL DEFAULT 0,
+                avatar_path TEXT NOT NULL DEFAULT '',
+                descriptor BLOB,
+                created_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE photo_faces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id TEXT NOT NULL,
+                person_id INTEGER NOT NULL,
+                confidence REAL NOT NULL DEFAULT 1.0,
+                UNIQUE(item_id, person_id)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX idx_photo_faces_person ON photo_faces(person_id)")
+        db.execSQL("CREATE INDEX idx_photo_faces_item ON photo_faces(item_id)")
 
         db.execSQL(
             """
@@ -98,6 +125,33 @@ class IndexDatabase private constructor(context: Context) :
                 )
                 """.trimIndent(),
             )
+        }
+        if (oldVersion < 3) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS people (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    is_named INTEGER NOT NULL DEFAULT 0,
+                    avatar_path TEXT NOT NULL DEFAULT '',
+                    descriptor BLOB,
+                    created_at_ms INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS photo_faces (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id TEXT NOT NULL,
+                    person_id INTEGER NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    UNIQUE(item_id, person_id)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_photo_faces_person ON photo_faces(person_id)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_photo_faces_item ON photo_faces(item_id)")
         }
     }
 
@@ -473,6 +527,9 @@ class IndexDatabase private constructor(context: Context) :
         return out
     }
 
+    /**
+     * Zero-Trust default-deny: an external app is NEVER allowed unless explicitly enabled by the user.
+     */
     fun isClientAllowed(packageName: String): Boolean {
         readableDatabase.rawQuery(
             "SELECT allowed FROM client_apps WHERE package_name = ?",
@@ -480,7 +537,19 @@ class IndexDatabase private constructor(context: Context) :
         ).use { c ->
             if (c.moveToFirst()) return c.getInt(0) != 0
         }
-        return true // Allowed by default once Android runtime permission ACCESS_INDEXED_FILES is granted
+        return false
+    }
+
+    fun recordBlockedAttempt(packageName: String) {
+        val now = System.currentTimeMillis()
+        writableDatabase.execSQL(
+            """
+            INSERT INTO client_apps (package_name, allowed, query_count, last_query_ms)
+            VALUES (?, 0, 0, ?)
+            ON CONFLICT(package_name) DO UPDATE SET last_query_ms = excluded.last_query_ms
+            """.trimIndent(),
+            arrayOf<Any>(packageName, now),
+        )
     }
 
     fun recordClientQuery(packageName: String) {
@@ -488,13 +557,149 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.execSQL(
             """
             INSERT INTO client_apps (package_name, allowed, query_count, last_query_ms)
-            VALUES (?, 1, 1, ?)
+            VALUES (?, 0, 1, ?)
             ON CONFLICT(package_name) DO UPDATE SET
                 query_count = query_count + 1,
                 last_query_ms = excluded.last_query_ms
             """.trimIndent(),
             arrayOf<Any>(packageName, now),
         )
+    }
+
+    // --- People & Face Clustering ---
+
+    fun getAllPeopleWithDescriptors(): List<Pair<PersonCluster, FloatArray?>> {
+        val out = mutableListOf<Pair<PersonCluster, FloatArray?>>()
+        readableDatabase.rawQuery(
+            """
+            SELECT p.id, p.name, p.is_named, p.avatar_path, p.descriptor, COUNT(f.item_id) AS cnt
+            FROM people p
+            LEFT JOIN photo_faces f ON f.person_id = p.id
+            GROUP BY p.id
+            ORDER BY p.is_named DESC, cnt DESC, p.id ASC
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val descBytes = c.getBlob(4)
+                val cluster = PersonCluster(
+                    id = c.getLong(0),
+                    name = c.getString(1),
+                    isNamed = c.getInt(2) != 0,
+                    avatarPath = c.getString(3),
+                    photoCount = c.getInt(5),
+                )
+                out += cluster to descBytes?.let(::bytesToFloatArray)
+            }
+        }
+        return out
+    }
+
+    fun getPeople(): List<PersonCluster> = getAllPeopleWithDescriptors().map { it.first }
+
+    fun createPerson(name: String, avatarPath: String, descriptor: FloatArray): Long {
+        val cv = ContentValues().apply {
+            put("name", name)
+            put("is_named", 0)
+            put("avatar_path", avatarPath)
+            put("descriptor", floatArrayToBytes(descriptor))
+            put("created_at_ms", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("people", null, cv)
+    }
+
+    fun linkPhotoFace(itemId: String, personId: Long, confidence: Float) {
+        val cv = ContentValues().apply {
+            put("item_id", itemId)
+            put("person_id", personId)
+            put("confidence", confidence)
+        }
+        writableDatabase.insertWithOnConflict("photo_faces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun renamePerson(personId: Long, rawName: String) {
+        val clean = rawName.trim()
+        if (clean.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("name", clean)
+                put("is_named", 1)
+            }
+            db.update("people", cv, "id = ?", arrayOf(personId.toString()))
+
+            // Refresh tags + FTS index on every photo linked to this person so searching their name works immediately
+            val itemIds = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT item_id FROM photo_faces WHERE person_id = ?",
+                arrayOf(personId.toString()),
+            ).use { c ->
+                while (c.moveToNext()) itemIds += c.getString(0)
+            }
+
+            for (itemId in itemIds) {
+                val names = mutableListOf<String>()
+                db.rawQuery(
+                    """
+                    SELECT p.name FROM people p
+                    JOIN photo_faces f ON f.person_id = p.id
+                    WHERE f.item_id = ? AND p.is_named = 1
+                    """.trimIndent(),
+                    arrayOf(itemId),
+                ).use { c ->
+                    while (c.moveToNext()) names += c.getString(0)
+                }
+                db.rawQuery(
+                    "SELECT title, subtitle, body_text, tags FROM indexed_items WHERE id = ?",
+                    arrayOf(itemId),
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        val title = c.getString(0)
+                        val subtitle = c.getString(1)
+                        val body = c.getString(2)
+                        val existingTags = c.getString(3)
+                        val baseTags = existingTags.substringBefore(" | people:").trim()
+                        val updatedTags = if (names.isNotEmpty()) {
+                            "$baseTags | people: ${names.joinToString(", ")}"
+                        } else {
+                            baseTags
+                        }
+                        val upd = ContentValues().apply { put("tags", updatedTags) }
+                        db.update("indexed_items", upd, "id = ?", arrayOf(itemId))
+                        db.delete("indexed_items_fts", "item_id = ?", arrayOf(itemId))
+                        val fts = ContentValues().apply {
+                            put("item_id", itemId)
+                            put("title", title)
+                            put("subtitle", subtitle)
+                            put("body_text", body)
+                            put("tags", updatedTags)
+                        }
+                        db.insert("indexed_items_fts", null, fts)
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getPhotosForPerson(personId: Long, limit: Int = 60): List<IndexedItem> {
+        val out = mutableListOf<IndexedItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT i.* FROM indexed_items i
+            JOIN photo_faces f ON f.item_id = i.id
+            WHERE f.person_id = ?
+            ORDER BY i.timestamp_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(personId.toString(), limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out += cursorToItem(c, includeEmbedding = false)
+        }
+        return out
     }
 
     fun setClientAllowed(packageName: String, allowed: Boolean) {
@@ -547,7 +752,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         @Volatile
         private var instance: IndexDatabase? = null

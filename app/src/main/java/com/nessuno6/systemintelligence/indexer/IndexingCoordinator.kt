@@ -78,6 +78,7 @@ object IndexingCoordinator {
                 var batchPhotos = 0
                 val photoCount = PhotoVideoIndexer(appCtx, db).indexAll(
                     enableOcr = prefs.enablePhotoOcr,
+                    enableFaces = prefs.enableFaceDetection,
                     shouldContinue = shouldContinue,
                 ) { msg ->
                     batchPhotos += 25
