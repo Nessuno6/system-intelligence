@@ -190,10 +190,14 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     modelDownloadStatus = "Preparing model download...",
                 )
             }
-            ModelSetupEstimator.downloadAllPending { prog, label ->
+            val arcFaceDownloaded = ModelSetupEstimator.downloadAllPending(ctx) { prog, label ->
                 _state.update {
                     it.copy(modelDownloadProgress = prog, modelDownloadStatus = label)
                 }
+            }
+            if (arcFaceDownloaded) {
+                // Clear old 192-dim MobileFaceNet clusters so ArcFace ResNet-50 512-dim builds fresh accurate clusters
+                db.resetFacesForReclustering()
             }
             val updatedPlan = ModelSetupEstimator.inspect(ctx)
             val updatedStatus = queryEngine.probeStatus()

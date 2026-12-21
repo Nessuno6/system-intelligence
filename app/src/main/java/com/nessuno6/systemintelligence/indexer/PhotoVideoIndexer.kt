@@ -16,6 +16,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.npu.ArcFaceEngine
 import com.nessuno6.systemintelligence.npu.MobileFaceNetEngine
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
@@ -82,8 +83,9 @@ class PhotoVideoIndexer(
         }.toTypedArray()
 
         val recognizer = if (enableOcr) TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) else null
-        val faceNetEngine = if (enableFaces) MobileFaceNetEngine(context) else null
-        val faceIndexer = if (enableFaces) FaceIndexer(context, db, faceNetEngine) else null
+        val arcFaceEngine = if (enableFaces) ArcFaceEngine(context) else null
+        val faceNetEngine = if (enableFaces && arcFaceEngine?.isModelDownloaded() != true) MobileFaceNetEngine(context) else null
+        val faceIndexer = if (enableFaces) FaceIndexer(context, db, arcFaceEngine, faceNetEngine) else null
         var scanned = 0
         var visionCount = 0
         val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -198,6 +200,7 @@ class PhotoVideoIndexer(
         } finally {
             recognizer?.close()
             faceIndexer?.close()
+            arcFaceEngine?.close()
             faceNetEngine?.close()
         }
 

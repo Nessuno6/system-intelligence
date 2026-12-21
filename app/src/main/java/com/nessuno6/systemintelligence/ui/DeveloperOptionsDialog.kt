@@ -184,7 +184,7 @@ fun DeveloperOptionsDialog(
                         DevToggleRow("On-device Photo OCR", "Extract text from screenshots & documents", state.enablePhotoOcr) {
                             viewModel.setSourceEnabled("ocr", it)
                         }
-                        DevToggleRow("MobileFaceNet Recognition", "Eye-aligned 192-dim LiteRT face clustering", state.enableFaceDetection) {
+                        DevToggleRow("ArcFace R50 Face Recognition", "5-point aligned 512-dim InsightFace IResNet-50 (ONNX)", state.enableFaceDetection) {
                             viewModel.setSourceEnabled("faces", it)
                         }
                         DevToggleRow("Show single-day faces", "Include unnamed faces seen on only 1 calendar day", state.showSingleDayFaces) {

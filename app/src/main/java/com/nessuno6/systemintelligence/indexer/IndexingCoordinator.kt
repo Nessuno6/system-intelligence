@@ -6,6 +6,7 @@ import android.net.Uri
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.npu.ArcFaceEngine
 import com.nessuno6.systemintelligence.npu.MobileFaceNetEngine
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
@@ -145,48 +146,54 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
-            // Dedicated MobileFaceNet (LiteRT) face recognition backfill + avatar self-healing
+            // High-precision ArcFace ResNet-50 (512-dim) face recognition backfill + avatar self-healing
             if (runPhotos && prefs.enableFaceDetection && shouldContinue()) {
                 val pendingFaces = db.getPhotosNeedingFaceScan(limit = 250)
-                MobileFaceNetEngine(appCtx).use { faceNet ->
-                    faceNet.ensureReady()
-                    FaceIndexer(appCtx, db, faceNet).use { faceIndexer ->
-                        faceIndexer.repairEmptyAvatars()
-                        if (pendingFaces.isNotEmpty()) {
-                            updateProgress(
-                                "${faceNet.backendLabel}: scanning ${pendingFaces.size} photos...",
-                                totalScanned,
-                                totalEmbedded,
-                            )
-                            for ((idx, pair) in pendingFaces.withIndex()) {
-                                if (!shouldContinue()) break
-                                val (itemId, uriStr) = pair
-                                runCatching {
-                                    val uri = Uri.parse(uriStr)
-                                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                    appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                                    var sample = 1
-                                    while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
-                                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                                    val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                                    if (bmp != null) {
-                                        try {
-                                            faceIndexer.indexFacesInBitmap(itemId, bmp)
-                                        } finally {
-                                            bmp.recycle()
+                ArcFaceEngine(appCtx).use { arcFace ->
+                    val arcReady = arcFace.ensureReady()
+                    val fallbackFaceNet = if (!arcReady) MobileFaceNetEngine(appCtx).also { it.ensureReady() } else null
+                    try {
+                        val activeLabel = if (arcReady) arcFace.backendLabel else (fallbackFaceNet?.backendLabel ?: "Face Recognition")
+                        FaceIndexer(appCtx, db, arcFace.takeIf { arcReady }, fallbackFaceNet).use { faceIndexer ->
+                            faceIndexer.repairEmptyAvatars()
+                            if (pendingFaces.isNotEmpty()) {
+                                updateProgress(
+                                    "$activeLabel: scanning ${pendingFaces.size} photos...",
+                                    totalScanned,
+                                    totalEmbedded,
+                                )
+                                for ((idx, pair) in pendingFaces.withIndex()) {
+                                    if (!shouldContinue()) break
+                                    val (itemId, uriStr) = pair
+                                    runCatching {
+                                        val uri = Uri.parse(uriStr)
+                                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                        appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                                        var sample = 1
+                                        while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
+                                        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                                        val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                                        if (bmp != null) {
+                                            try {
+                                                faceIndexer.indexFacesInBitmap(itemId, bmp)
+                                            } finally {
+                                                bmp.recycle()
+                                            }
                                         }
                                     }
-                                }
-                                db.markPhotoFaceScanned(itemId)
-                                if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
-                                    updateProgress(
-                                        "${faceNet.backendLabel}: ${idx + 1}/${pendingFaces.size} photos",
-                                        totalScanned,
-                                        totalEmbedded,
-                                    )
+                                    db.markPhotoFaceScanned(itemId)
+                                    if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
+                                        updateProgress(
+                                            "$activeLabel: ${idx + 1}/${pendingFaces.size} photos",
+                                            totalScanned,
+                                            totalEmbedded,
+                                        )
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        fallbackFaceNet?.close()
                     }
                 }
             }

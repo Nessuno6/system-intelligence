@@ -32,6 +32,7 @@ object ModelSetupEstimator {
     private const val GEMINI_NANO_MB = 1450
 
     suspend fun inspect(context: Context): ModelDownloadPlan {
+        val arcFaceNeedsDownload = !ArcFaceEngine.isDownloaded(context)
         var embedNeedsDownload = false
         var promptNeedsDownload = false
 
@@ -67,10 +68,12 @@ object ModelSetupEstimator {
         }
 
         val pending = buildList {
+            if (arcFaceNeedsDownload) add("ArcFace R50 Face ID (~${ArcFaceEngine.MODEL_SIZE_MB} MB)")
             if (embedNeedsDownload) add("Semantic Search (~${EMBEDDING_GEMMA_MB} MB)")
             if (promptNeedsDownload) add("File Summaries (~${GEMINI_NANO_MB} MB)")
         }
-        val totalMb = (if (embedNeedsDownload) EMBEDDING_GEMMA_MB else 0) +
+        val totalMb = (if (arcFaceNeedsDownload) ArcFaceEngine.MODEL_SIZE_MB else 0) +
+            (if (embedNeedsDownload) EMBEDDING_GEMMA_MB else 0) +
             (if (promptNeedsDownload) GEMINI_NANO_MB else 0)
 
         val (netLabel, mbps) = estimateNetworkMbps(context)
@@ -87,7 +90,7 @@ object ModelSetupEstimator {
                 allReady = true,
                 needsDownload = false,
                 networkLabel = netLabel,
-                summaryText = "All on-device models ready (Face Recognition + Search)",
+                summaryText = "All on-device models ready (ArcFace R50 512d + Search)",
             )
         } else {
             val eta = IndexEstimator.formatDuration(downloadMs)
@@ -103,7 +106,14 @@ object ModelSetupEstimator {
         }
     }
 
-    suspend fun downloadAllPending(onProgress: (Float?, String) -> Unit) {
+    suspend fun downloadAllPending(
+        context: Context,
+        onProgress: (Float?, String) -> Unit,
+    ): Boolean {
+        var arcFaceJustDownloaded = false
+        if (!ArcFaceEngine.isDownloaded(context)) {
+            arcFaceJustDownloaded = ArcFaceEngine.downloadModel(context, onProgress)
+        }
         try {
             val models = EmbeddingGeneration.getEmbeddingModels()
             val primary = models.firstOrNull()
@@ -155,6 +165,7 @@ object ModelSetupEstimator {
         } catch (_: Throwable) {
             // Best-effort
         }
+        return arcFaceJustDownloaded
     }
 
     private fun estimateNetworkMbps(context: Context): Pair<String, Double> {

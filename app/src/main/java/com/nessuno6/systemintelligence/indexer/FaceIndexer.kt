@@ -12,23 +12,24 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.PersonCluster
+import com.nessuno6.systemintelligence.npu.ArcFaceEngine
 import com.nessuno6.systemintelligence.npu.MobileFaceNetEngine
 import kotlinx.coroutines.tasks.await
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.atan2
 
 /**
- * Dedicated on-device face recognition & clustering for Gallery photos:
+ * High-precision on-device face recognition & clustering for Gallery photos:
  * - ML Kit Face Detection in PERFORMANCE_MODE_ACCURATE + LANDMARK_MODE_ALL
- * - Eye-landmark horizontal alignment (de-tilting rotated heads)
- * - MobileFaceNet (`mobilefacenet.tflite`) 192-dim identity embeddings via LiteRT 2.3.0
- * - Running L2-normalized centroid clustering for high identity accuracy across lighting & angles
+ * - Exact 5-point Umeyama similarity alignment to InsightFace's 112x112 template
+ * - Primary: ArcFace IResNet-50 (`w600k_r50.onnx`, 512-dim, WebFace600K) via ONNX Runtime
+ * - Fallback: MobileFaceNet (192-dim) only before ArcFace is downloaded
  */
 class FaceIndexer(
     private val context: Context,
     private val db: IndexDatabase,
-    private val faceNet: MobileFaceNetEngine? = null,
+    private val arcFace: ArcFaceEngine? = null,
+    private val fallbackFaceNet: MobileFaceNetEngine? = null,
 ) : AutoCloseable {
 
     private val detector: FaceDetector = FaceDetection.getClient(
@@ -46,8 +47,11 @@ class FaceIndexer(
     }
 
     suspend fun indexFacesInBitmap(itemId: String, bitmap: Bitmap): List<String> {
-        val engine = faceNet ?: return emptyList()
-        if (!engine.ensureReady()) return emptyList()
+        val useArcFace = arcFace?.ensureReady() == true
+        val useFallback = !useArcFace && (fallbackFaceNet?.ensureReady() == true)
+        if (!useArcFace && !useFallback) return emptyList()
+
+        val matchThreshold = if (useArcFace) ARCFACE_MATCH_THRESHOLD else MOBILEFACENET_MATCH_THRESHOLD
 
         val faces = runCatching {
             detector.process(InputImage.fromBitmap(bitmap, 0)).await()
@@ -58,13 +62,16 @@ class FaceIndexer(
         val matchedNamedPeople = LinkedHashSet<String>()
 
         for (face in faces.take(8)) {
-            // Skip tiny/blurry background faces or extreme profiles (> 42 deg yaw)
             if (face.boundingBox.width() < 48 || face.boundingBox.height() < 48) continue
             if (kotlin.math.abs(face.headEulerAngleY) > 42f) continue
 
-            val aligned = cropAndAlignFace(bitmap, face) ?: continue
+            val aligned = ArcFaceEngine.alignFace5Point(bitmap, face) ?: continue
             try {
-                val embedding = engine.embedFace(aligned) ?: continue
+                val embedding = if (useArcFace) {
+                    arcFace?.embedAlignedFace(aligned)
+                } else {
+                    fallbackFaceNet?.embedFace(aligned)
+                } ?: continue
 
                 var bestIdx = -1
                 var bestSim = -1.0
@@ -79,7 +86,7 @@ class FaceIndexer(
                     }
                 }
 
-                if (bestIdx >= 0 && bestSim >= MOBILEFACENET_MATCH_THRESHOLD) {
+                if (bestIdx >= 0 && bestSim >= matchThreshold) {
                     val (person, oldCentroid) = existing[bestIdx]
                     // Self-heal missing or 0-byte avatars
                     val existingFile = person.avatarPath.takeIf { it.isNotBlank() }?.let(::File)
@@ -155,7 +162,7 @@ class FaceIndexer(
                         detector.process(InputImage.fromBitmap(bmp, 0)).await()
                     }.getOrDefault(emptyList())
                     val firstFace = faces.firstOrNull() ?: continue
-                    val crop = cropAndAlignFace(bmp, firstFace) ?: continue
+                    val crop = ArcFaceEngine.alignFace5Point(bmp, firstFace) ?: continue
                     try {
                         val healed = File(facesDir, "face_${System.currentTimeMillis()}_p${person.id}.jpg")
                         if (saveCropJpeg(crop, healed)) {
@@ -188,7 +195,9 @@ class FaceIndexer(
     }
 
     companion object {
-        // MobileFaceNet 192-dim L2-normalized cosine similarity threshold
+        // InsightFace ArcFace ResNet-50 (WebFace600K) 512-dim cosine threshold
+        private const val ARCFACE_MATCH_THRESHOLD = 0.46
+        // MobileFaceNet 192-dim fallback cosine threshold
         private const val MOBILEFACENET_MATCH_THRESHOLD = 0.62
 
         private fun blendAndNormalize(oldCentroid: FloatArray, newVec: FloatArray, oldCount: Int): FloatArray {
@@ -196,48 +205,7 @@ class FaceIndexer(
             val blended = FloatArray(oldCentroid.size) { i ->
                 (oldCentroid[i] * weightOld + newVec[i]) / (weightOld + 1f)
             }
-            return MobileFaceNetEngine.l2Normalize(blended)
-        }
-
-        /**
-         * Crops the face with tight framing and rotates it so the left and right eyes
-         * sit horizontally (standard alignment expected by MobileFaceNet).
-         */
-        private fun cropAndAlignFace(src: Bitmap, face: Face): Bitmap? {
-            val box: Rect = face.boundingBox
-            val padX = (box.width() * 0.14f).toInt()
-            val padY = (box.height() * 0.18f).toInt()
-            val left = (box.left - padX).coerceIn(0, src.width - 1)
-            val top = (box.top - padY).coerceIn(0, src.height - 1)
-            val right = (box.right + padX).coerceIn(left + 1, src.width)
-            val bottom = (box.bottom + padY).coerceIn(top + 1, src.height)
-            val w = right - left
-            val h = bottom - top
-            if (w < 32 || h < 32) return null
-
-            val raw = Bitmap.createBitmap(src, left, top, w, h)
-            val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
-            val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
-
-            val aligned = if (leftEye != null && rightEye != null) {
-                val dx = rightEye.x - leftEye.x
-                val dy = rightEye.y - leftEye.y
-                val angleDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                if (kotlin.math.abs(angleDeg) in 2f..40f) {
-                    val m = Matrix().apply { postRotate(-angleDeg, raw.width / 2f, raw.height / 2f) }
-                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
-                        if (it !== raw) raw.recycle()
-                    }
-                } else {
-                    raw
-                }
-            } else {
-                raw
-            }
-
-            val scaled = Bitmap.createScaledBitmap(aligned, MobileFaceNetEngine.INPUT_DIM, MobileFaceNetEngine.INPUT_DIM, true)
-            if (scaled !== aligned && !aligned.isRecycled) aligned.recycle()
-            return scaled
+            return ArcFaceEngine.l2Normalize(blended)
         }
     }
 }
