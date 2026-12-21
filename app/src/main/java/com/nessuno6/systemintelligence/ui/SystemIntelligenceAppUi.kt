@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -580,9 +581,10 @@ private fun SearchTab(
                             OneUiListRow(
                                 title = item.title,
                                 value = "$badge • ${item.type.label}",
-                                summary = listOf(item.subtitle, item.bodyText.take(120))
-                                    .filter { it.isNotBlank() }
-                                    .joinToString("\n"),
+                                summary = listOf(
+                                    item.shortDescription.ifBlank { item.subtitle },
+                                    item.bodyText.take(100),
+                                ).filter { it.isNotBlank() }.distinct().joinToString("\n"),
                                 leadingIcon = icon,
                                 showDivider = idx != state.searchResults.lastIndex,
                                 onClick = { viewModel.openIndexedItem(hit) },
@@ -659,9 +661,14 @@ private fun ConnectedAppsTab(
         <!-- In client app AndroidManifest.xml (Wayfinder, Spotlight, etc.) -->
         <uses-permission android:name="${IndexedFilesProvider.PERMISSION_ACCESS_INDEXED_FILES}" />
 
-        // Query unified index:
-        val uri = Uri.parse("content://${IndexedFilesProvider.AUTHORITY}/search?q=passport&semantic=true")
-        context.contentResolver.query(uri, null, null, null, null)
+        // 1. Search unified index:
+        val searchUri = Uri.parse("content://${IndexedFilesProvider.AUTHORITY}/search?q=passport&semantic=true")
+        context.contentResolver.query(searchUri, null, null, null, null)
+
+        // 2. Request a file's short description (e.g. from Wayfinder):
+        val descUri = Uri.parse("content://${IndexedFilesProvider.AUTHORITY}/describe")
+            .buildUpon().appendQueryParameter("path", "/storage/emulated/0/Download/invoice.pdf").build()
+        context.contentResolver.query(descUri, null, null, null, null)
         """.trimIndent()
     }
 
@@ -1043,17 +1050,18 @@ private fun PeopleStripCard(
                 showDivider = false,
             )
         } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                people.forEach { person ->
+                items(people, key = { it.id }) { person ->
                     val isSelected = person.id == selectedPersonId
-                    val bmp = remember(person.avatarPath) {
-                        runCatching { BitmapFactory.decodeFile(person.avatarPath)?.asImageBitmap() }.getOrNull()
+                    val bmp = remember(person.id, person.avatarPath) {
+                        runCatching {
+                            val f = java.io.File(person.avatarPath)
+                            if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+                        }.getOrNull()
                     }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,

@@ -129,18 +129,20 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(shouldContinue)
             }
 
-            // Backfill high-accuracy face detection (ACCURATE + Landmarks + NPU when multimodal)
+            // Backfill high-accuracy face detection + self-heal any 0-byte face avatars
             if (prefs.indexPhotosVideos && prefs.enableFaceDetection && shouldContinue()) {
                 val pendingFaces = db.getPhotosNeedingFaceScan(limit = 150)
-                if (pendingFaces.isNotEmpty()) {
-                    updateProgress("High-accuracy face scan (${pendingFaces.size} photos)...", totalScanned, totalEmbedded)
-                    val npuForFaces = if (prefs.enableNpuEmbeddings) {
-                        NpuEmbeddingEngine(appCtx).also { it.acquireReady() }
-                    } else {
-                        null
-                    }
-                    try {
-                        FaceIndexer(appCtx, db, npuForFaces).use { faceIndexer ->
+                val npuForFaces = if (prefs.enableNpuEmbeddings && pendingFaces.isNotEmpty()) {
+                    NpuEmbeddingEngine(appCtx).also { it.acquireReady() }
+                } else {
+                    null
+                }
+                try {
+                    FaceIndexer(appCtx, db, npuForFaces).use { faceIndexer ->
+                        // Self-heal any previously saved 0-byte face avatars
+                        faceIndexer.repairEmptyAvatars()
+                        if (pendingFaces.isNotEmpty()) {
+                            updateProgress("High-accuracy face scan (${pendingFaces.size} photos)...", totalScanned, totalEmbedded)
                             for ((idx, pair) in pendingFaces.withIndex()) {
                                 if (!shouldContinue()) break
                                 val (itemId, uriStr) = pair
@@ -170,8 +172,26 @@ object IndexingCoordinator {
                                 }
                             }
                         }
-                    } finally {
-                        npuForFaces?.close()
+                    }
+                } finally {
+                    npuForFaces?.close()
+                }
+            }
+
+            // Generate concise short descriptions for files & photos (for Wayfinder / client apps)
+            if (shouldContinue()) {
+                val undescribed = db.getItemsNeedingDescriptions(limit = 150)
+                if (undescribed.isNotEmpty()) {
+                    updateProgress("Generating file descriptions (${undescribed.size} items)...", totalScanned, totalEmbedded)
+                    for ((idx, item) in undescribed.withIndex()) {
+                        if (!shouldContinue()) break
+                        val desc = FileDescriptionEngine.generateDescription(
+                            item = item,
+                            preferAi = prefs.enableNpuEmbeddings && idx < 40,
+                        )
+                        if (desc.isNotBlank()) {
+                            db.updateShortDescription(item.id, desc)
+                        }
                     }
                 }
             }

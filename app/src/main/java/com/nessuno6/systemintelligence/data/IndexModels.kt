@@ -23,6 +23,7 @@ data class IndexedItem(
     val type: IndexedType,
     val title: String,
     val subtitle: String = "",
+    val shortDescription: String = "",
     val bodyText: String = "",
     val tags: String = "",
     val uri: String = "",

@@ -23,6 +23,7 @@ class IndexDatabase private constructor(context: Context) :
                 type TEXT NOT NULL,
                 title TEXT NOT NULL,
                 subtitle TEXT NOT NULL DEFAULT '',
+                short_description TEXT NOT NULL DEFAULT '',
                 body_text TEXT NOT NULL DEFAULT '',
                 tags TEXT NOT NULL DEFAULT '',
                 uri TEXT NOT NULL DEFAULT '',
@@ -163,6 +164,11 @@ class IndexDatabase private constructor(context: Context) :
                 db.execSQL("ALTER TABLE people ADD COLUMN contact_uri TEXT NOT NULL DEFAULT ''")
             }
         }
+        if (oldVersion < 6) {
+            runCatching {
+                db.execSQL("ALTER TABLE indexed_items ADD COLUMN short_description TEXT NOT NULL DEFAULT ''")
+            }
+        }
     }
 
     fun getModifiedMap(type: IndexedType): Map<String, Long> {
@@ -187,6 +193,7 @@ class IndexDatabase private constructor(context: Context) :
                 put("type", item.type.key)
                 put("title", item.title)
                 put("subtitle", item.subtitle)
+                put("short_description", item.shortDescription)
                 put("body_text", item.bodyText)
                 put("tags", item.tags)
                 put("uri", item.uri)
@@ -214,6 +221,7 @@ class IndexDatabase private constructor(context: Context) :
                 put("item_id", item.id)
                 put("title", item.title)
                 put("subtitle", item.subtitle)
+                put("short_description", item.shortDescription)
                 put("body_text", item.bodyText)
                 put("tags", item.tags)
             }
@@ -222,6 +230,56 @@ class IndexDatabase private constructor(context: Context) :
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun updateShortDescription(itemId: String, description: String) {
+        val cv = ContentValues().apply { put("short_description", description.trim()) }
+        writableDatabase.update("indexed_items", cv, "id = ?", arrayOf(itemId))
+    }
+
+    fun getItemsNeedingDescriptions(limit: Int = 80): List<IndexedItem> {
+        val out = mutableListOf<IndexedItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM indexed_items
+            WHERE type IN ('FILE', 'PHOTO', 'VIDEO') AND (short_description = '' OR short_description IS NULL)
+            ORDER BY timestamp_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out += cursorToItem(c, includeEmbedding = false)
+        }
+        return out
+    }
+
+    fun findItemForDescribe(id: String?, uri: String?, path: String?): IndexedItem? {
+        val (where, arg) = when {
+            !id.isNullOrBlank() -> "id = ?" to id.trim()
+            !uri.isNullOrBlank() -> "uri = ?" to uri.trim()
+            !path.isNullOrBlank() -> {
+                val clean = path.trim()
+                val suffix = clean.substringAfter("/storage/emulated/0/", clean).trimStart('/')
+                "(path = ? OR path = ? OR path LIKE ?)" to suffix
+            }
+            else -> return null
+        }
+        val sql = "SELECT * FROM indexed_items WHERE $where ORDER BY timestamp_ms DESC LIMIT 1"
+        val args = if (!path.isNullOrBlank() && id.isNullOrBlank() && uri.isNullOrBlank()) {
+            val clean = path.trim()
+            val suffix = clean.substringAfter("/storage/emulated/0/", clean).trimStart('/')
+            arrayOf(clean, suffix, "%/$suffix")
+        } else {
+            arrayOf(arg)
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            return if (c.moveToFirst()) cursorToItem(c, includeEmbedding = false) else null
+        }
+    }
+
+    fun updatePersonAvatarPath(personId: Long, avatarPath: String) {
+        val cv = ContentValues().apply { put("avatar_path", avatarPath) }
+        writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
     }
 
     fun updateEmbedding(itemId: String, vector: FloatArray, dim: Int, modelSignature: String) {
@@ -773,11 +831,13 @@ class IndexDatabase private constructor(context: Context) :
 
     private fun cursorToItem(c: Cursor, includeEmbedding: Boolean): IndexedItem {
         val embBytes = if (includeEmbedding) c.getBlob(c.getColumnIndexOrThrow("embedding")) else null
+        val descIdx = c.getColumnIndex("short_description")
         return IndexedItem(
             id = c.getString(c.getColumnIndexOrThrow("id")),
             type = IndexedType.fromKey(c.getString(c.getColumnIndexOrThrow("type"))) ?: IndexedType.FILE,
             title = c.getString(c.getColumnIndexOrThrow("title")),
             subtitle = c.getString(c.getColumnIndexOrThrow("subtitle")),
+            shortDescription = if (descIdx >= 0) c.getString(descIdx).orEmpty() else "",
             bodyText = c.getString(c.getColumnIndexOrThrow("body_text")),
             tags = c.getString(c.getColumnIndexOrThrow("tags")),
             uri = c.getString(c.getColumnIndexOrThrow("uri")),
@@ -797,7 +857,7 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
 
         @Volatile
         private var instance: IndexDatabase? = null

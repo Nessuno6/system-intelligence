@@ -55,13 +55,24 @@ class FaceIndexer(
         for (face in faces.take(8)) {
             val crop = cropFaceSquare(bitmap, face.boundingBox) ?: continue
             try {
-                val npuVec = npuEngine?.embedFaceCrop(crop)
+                // Pass a dedicated copy to NPU ImagePart because ImagePart.close() recycles its bitmap!
+                val npuVec = if (npuEngine != null) {
+                    val npuCopy = crop.copy(Bitmap.Config.ARGB_8888, false)
+                    try {
+                        npuEngine.embedFaceCrop(npuCopy)
+                    } finally {
+                        if (!npuCopy.isRecycled) npuCopy.recycle()
+                    }
+                } else {
+                    null
+                }
                 val descriptor = npuVec ?: computeRichFaceDescriptor(crop)
                 val threshold = if (npuVec != null) NPU_MATCH_THRESHOLD else LOCAL_MATCH_THRESHOLD
 
                 var bestPersonId = -1L
                 var bestPersonName = ""
                 var bestIsNamed = false
+                var bestAvatarPath = ""
                 var bestSim = -1.0
 
                 for ((person, storedDesc) in existing) {
@@ -72,10 +83,19 @@ class FaceIndexer(
                         bestPersonId = person.id
                         bestPersonName = person.name
                         bestIsNamed = person.isNamed
+                        bestAvatarPath = person.avatarPath
                     }
                 }
 
                 if (bestPersonId > 0L && bestSim >= threshold) {
+                    // Self-heal missing or 0-byte avatars automatically
+                    val existingFile = bestAvatarPath.takeIf { it.isNotBlank() }?.let(::File)
+                    if (existingFile == null || !existingFile.exists() || existingFile.length() == 0L) {
+                        val healed = File(facesDir, "face_${System.currentTimeMillis()}_p$bestPersonId.jpg")
+                        if (saveCropJpeg(crop, healed)) {
+                            db.updatePersonAvatarPath(bestPersonId, healed.absolutePath)
+                        }
+                    }
                     db.linkPhotoFace(itemId, bestPersonId, bestSim.toFloat())
                     if (bestIsNamed && bestPersonName.isNotBlank()) {
                         matchedNamedPeople += bestPersonName
@@ -83,11 +103,7 @@ class FaceIndexer(
                 } else {
                     val nextNum = existing.size + 1
                     val avatarFile = File(facesDir, "face_${System.currentTimeMillis()}_$nextNum.jpg")
-                    runCatching {
-                        FileOutputStream(avatarFile).use { out ->
-                            crop.compress(Bitmap.CompressFormat.JPEG, 88, out)
-                        }
-                    }
+                    saveCropJpeg(crop, avatarFile)
                     val newId = db.createPerson(
                         name = "Person $nextNum",
                         avatarPath = avatarFile.absolutePath,
@@ -109,6 +125,65 @@ class FaceIndexer(
             }
         }
         return matchedNamedPeople.toList()
+    }
+
+    /**
+     * Repairs any existing person cluster whose avatar JPEG is missing or 0 bytes
+     * by re-cropping a face from one of their linked photos.
+     */
+    suspend fun repairEmptyAvatars() {
+        val broken = db.getPeople().filter { p ->
+            val f = p.avatarPath.takeIf { it.isNotBlank() }?.let(::File)
+            f == null || !f.exists() || f.length() == 0L
+        }
+        if (broken.isEmpty()) return
+        for (person in broken) {
+            val photos = db.getPhotosForPerson(person.id, limit = 3)
+            for (photo in photos) {
+                val uri = runCatching { android.net.Uri.parse(photo.uri) }.getOrNull() ?: continue
+                val bmp = runCatching {
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use {
+                        android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+                    }
+                    var sample = 1
+                    while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) sample *= 2
+                    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                    context.contentResolver.openInputStream(uri)?.use {
+                        android.graphics.BitmapFactory.decodeStream(it, null, opts)
+                    }
+                }.getOrNull() ?: continue
+                try {
+                    val faces = runCatching {
+                        detector.process(InputImage.fromBitmap(bmp, 0)).await()
+                    }.getOrDefault(emptyList())
+                    val firstFace = faces.firstOrNull() ?: continue
+                    val crop = cropFaceSquare(bmp, firstFace.boundingBox) ?: continue
+                    try {
+                        val healed = File(facesDir, "face_${System.currentTimeMillis()}_p${person.id}.jpg")
+                        if (saveCropJpeg(crop, healed)) {
+                            db.updatePersonAvatarPath(person.id, healed.absolutePath)
+                            break
+                        }
+                    } finally {
+                        if (!crop.isRecycled) crop.recycle()
+                    }
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+        }
+    }
+
+    private fun saveCropJpeg(crop: Bitmap, target: File): Boolean {
+        if (crop.isRecycled) return false
+        return runCatching {
+            FileOutputStream(target).use { out ->
+                val ok = crop.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                out.flush()
+                ok && target.length() > 0L
+            }
+        }.getOrDefault(false)
     }
 
     override fun close() {

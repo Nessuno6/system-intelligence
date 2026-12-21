@@ -170,24 +170,23 @@ class PhotoVideoIndexer(
                         baseTags
                     }
 
-                    db.upsertItem(
-                        IndexedItem(
-                            id = itemId,
-                            type = IndexedType.PHOTO,
-                            title = name,
-                            subtitle = subtitle,
-                            bodyText = ocrText,
-                            tags = tags,
-                            uri = uri.toString(),
-                            mimeType = mime,
-                            path = relPath + name,
-                            sizeBytes = size,
-                            timestampMs = taken,
-                            modifiedMs = modSec,
-                            lat = lat,
-                            lng = lng,
-                        ),
+                    val draft = IndexedItem(
+                        id = itemId,
+                        type = IndexedType.PHOTO,
+                        title = name,
+                        subtitle = subtitle,
+                        bodyText = ocrText,
+                        tags = tags,
+                        uri = uri.toString(),
+                        mimeType = mime,
+                        path = relPath + name,
+                        sizeBytes = size,
+                        timestampMs = taken,
+                        modifiedMs = modSec,
+                        lat = lat,
+                        lng = lng,
                     )
+                    db.upsertItem(draft.copy(shortDescription = FileDescriptionEngine.buildInstantDescription(draft)))
                     scanned++
                     if (scanned % 25 == 0) {
                         onProgress("Indexed $scanned photos...")

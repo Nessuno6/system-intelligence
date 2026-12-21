@@ -11,6 +11,7 @@ import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.SearchHit
+import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import kotlinx.coroutines.runBlocking
 
@@ -31,6 +32,7 @@ class IndexedFilesProvider : ContentProvider() {
         addURI(AUTHORITY, "search", CODE_SEARCH)
         addURI(AUTHORITY, "photos", CODE_PHOTOS)
         addURI(AUTHORITY, "stats", CODE_STATS)
+        addURI(AUTHORITY, "describe", CODE_DESCRIBE)
     }
 
     override fun onCreate(): Boolean = true
@@ -110,6 +112,38 @@ class IndexedFilesProvider : ContentProvider() {
                 querySearch(ctx, db, prefs, q, typeFilter, useSemantic, limit)
             }
 
+            CODE_DESCRIBE -> {
+                val itemId = uri.getQueryParameter("id")
+                val targetUri = uri.getQueryParameter("uri")
+                val targetPath = uri.getQueryParameter("path")
+                val preferAi = uri.getQueryParameter("ai") != "false"
+                val item = db.findItemForDescribe(itemId, targetUri, targetPath)
+                MatrixCursor(DESCRIBE_COLUMNS).apply {
+                    if (item != null) {
+                        val description = item.shortDescription.ifBlank {
+                            val generated = runBlocking {
+                                FileDescriptionEngine.generateDescription(item, preferAi = preferAi)
+                            }
+                            if (generated.isNotBlank()) db.updateShortDescription(item.id, generated)
+                            generated
+                        }
+                        addRow(
+                            arrayOf<Any?>(
+                                item.id,
+                                item.title,
+                                item.type.key,
+                                item.path,
+                                item.uri,
+                                description,
+                                item.tags,
+                                item.mimeType,
+                                item.sizeBytes,
+                            ),
+                        )
+                    }
+                }
+            }
+
             else -> null
         }
     }
@@ -164,6 +198,7 @@ class IndexedFilesProvider : ContentProvider() {
                         item.type.key,
                         item.title,
                         item.subtitle,
+                        item.shortDescription.ifBlank { FileDescriptionEngine.buildInstantDescription(item) },
                         item.bodyText,
                         item.tags,
                         item.uri,
@@ -199,12 +234,14 @@ class IndexedFilesProvider : ContentProvider() {
         private const val CODE_SEARCH = 2
         private const val CODE_PHOTOS = 3
         private const val CODE_STATS = 4
+        private const val CODE_DESCRIBE = 5
 
         val ITEM_COLUMNS = arrayOf(
             "id",
             "type",
             "title",
             "subtitle",
+            "short_description",
             "body_text",
             "tags",
             "uri",
@@ -216,6 +253,18 @@ class IndexedFilesProvider : ContentProvider() {
             "lng",
             "score",
             "match_source",
+        )
+
+        val DESCRIBE_COLUMNS = arrayOf(
+            "id",
+            "title",
+            "type",
+            "path",
+            "uri",
+            "short_description",
+            "tags",
+            "mime_type",
+            "size_bytes",
         )
 
         val STATS_COLUMNS = arrayOf(

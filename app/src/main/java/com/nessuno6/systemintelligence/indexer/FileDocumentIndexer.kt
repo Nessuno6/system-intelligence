@@ -91,22 +91,21 @@ class FileDocumentIndexer(
                         .filter { it.isNotBlank() }
                         .joinToString(" ")
 
-                    db.upsertItem(
-                        IndexedItem(
-                            id = itemId,
-                            type = IndexedType.FILE,
-                            title = name,
-                            subtitle = subtitle,
-                            bodyText = extracted,
-                            tags = tags,
-                            uri = uri.toString(),
-                            mimeType = mime,
-                            path = relPath + name,
-                            sizeBytes = size,
-                            timestampMs = modSec * 1000L,
-                            modifiedMs = modSec,
-                        ),
+                    val draft = IndexedItem(
+                        id = itemId,
+                        type = IndexedType.FILE,
+                        title = name,
+                        subtitle = subtitle,
+                        bodyText = extracted,
+                        tags = tags,
+                        uri = uri.toString(),
+                        mimeType = mime,
+                        path = relPath + name,
+                        sizeBytes = size,
+                        timestampMs = modSec * 1000L,
+                        modifiedMs = modSec,
                     )
+                    db.upsertItem(draft.copy(shortDescription = FileDescriptionEngine.buildInstantDescription(draft)))
                     scanned++
                     if (scanned % 40 == 0) onProgress("Indexed $scanned files & docs...")
                 }

@@ -17,6 +17,7 @@ kotlin = "2.3.20"
 kotlinxSerializationJson = "1.8.0"
 mlkitFaceDetection = "16.1.7"
 mlkitGenAiEmbedding = "1.0.0-alpha2"
+mlkitGenAiPrompt = "1.0.0-beta4"
 mlkitTextRecognition = "16.0.1"
 workManager = "2.10.1"
 
@@ -40,6 +41,7 @@ kotlinx-coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-cor
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 mlkit-face-detection = { module = "com.google.mlkit:face-detection", version.ref = "mlkitFaceDetection" }
 mlkit-genai-embedding = { module = "com.google.mlkit:genai-embedding", version.ref = "mlkitGenAiEmbedding" }
+mlkit-genai-prompt = { module = "com.google.mlkit:genai-prompt", version.ref = "mlkitGenAiPrompt" }
 mlkit-text-recognition = { module = "com.google.mlkit:text-recognition", version.ref = "mlkitTextRecognition" }
 junit = { module = "junit:junit", version.ref = "junit" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
