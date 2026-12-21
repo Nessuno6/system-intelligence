@@ -7,6 +7,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Binder
+import android.os.Bundle
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
@@ -33,9 +34,67 @@ class IndexedFilesProvider : ContentProvider() {
         addURI(AUTHORITY, "photos", CODE_PHOTOS)
         addURI(AUTHORITY, "stats", CODE_STATS)
         addURI(AUTHORITY, "describe", CODE_DESCRIBE)
+        addURI(AUTHORITY, "people_sync", CODE_PEOPLE_SYNC)
     }
 
     override fun onCreate(): Boolean = true
+
+    private fun enforceAccess(
+        ctx: android.content.Context,
+        db: IndexDatabase,
+        prefs: IndexPreferences,
+    ) {
+        val callerUid = Binder.getCallingUid()
+        val myUid = android.os.Process.myUid()
+        if (callerUid == myUid) return
+
+        // Zero-Trust Security Gate:
+        // 1. Verify calling package against Binder UID (prevents package spoofing)
+        val uidPackages = ctx.packageManager.getPackagesForUid(callerUid)?.toSet().orEmpty()
+        val caller = callingPackage?.takeIf { it in uidPackages } ?: uidPackages.firstOrNull()
+            ?: throw SecurityException("Unable to verify caller identity")
+
+        // 2. Global Lock (ON by default): blocks ALL external apps regardless of Android permission
+        if (prefs.lockExternalAccess) {
+            db.recordBlockedAttempt(caller)
+            throw SecurityException("System Intelligence index is locked: external app access is disabled")
+        }
+
+        // 3. Explicit per-app opt-in allowlist (Default-Deny)
+        if (!db.isClientAllowed(caller)) {
+            db.recordBlockedAttempt(caller)
+            throw SecurityException("Access to System Intelligence indexed files is not approved for $caller")
+        }
+        db.recordClientQuery(caller)
+    }
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        val ctx = context ?: return null
+        val db = IndexDatabase.getInstance(ctx)
+        val prefs = IndexPreferences(ctx)
+        enforceAccess(ctx, db, prefs)
+
+        return when (method) {
+            METHOD_EXPORT_PEOPLE_SYNC -> {
+                val json = db.exportPeopleSyncJson()
+                Bundle().apply {
+                    putString("json", json)
+                    putInt("count", db.getPeople(includeSingleDayUnnamed = true, includeHidden = true).size)
+                }
+            }
+            METHOD_IMPORT_PEOPLE_SYNC -> {
+                val payload = arg ?: extras?.getString("json").orEmpty()
+                val res = db.importPeopleSyncJson(payload)
+                Bundle().apply {
+                    putInt("received", res.received)
+                    putInt("matched", res.matched)
+                    putInt("created", res.created)
+                    putInt("merged", res.merged)
+                }
+            }
+            else -> null
+        }
+    }
 
     override fun query(
         uri: Uri,
@@ -47,29 +106,7 @@ class IndexedFilesProvider : ContentProvider() {
         val ctx = context ?: return null
         val db = IndexDatabase.getInstance(ctx)
         val prefs = IndexPreferences(ctx)
-
-        val callerUid = Binder.getCallingUid()
-        val myUid = android.os.Process.myUid()
-        if (callerUid != myUid) {
-            // Zero-Trust Security Gate:
-            // 1. Verify calling package against Binder UID (prevents package spoofing)
-            val uidPackages = ctx.packageManager.getPackagesForUid(callerUid)?.toSet().orEmpty()
-            val caller = callingPackage?.takeIf { it in uidPackages } ?: uidPackages.firstOrNull()
-                ?: throw SecurityException("Unable to verify caller identity")
-
-            // 2. Global Lock (ON by default): blocks ALL external apps regardless of Android permission
-            if (prefs.lockExternalAccess) {
-                db.recordBlockedAttempt(caller)
-                throw SecurityException("System Intelligence index is locked: external app access is disabled")
-            }
-
-            // 3. Explicit per-app opt-in allowlist (Default-Deny)
-            if (!db.isClientAllowed(caller)) {
-                db.recordBlockedAttempt(caller)
-                throw SecurityException("Access to System Intelligence indexed files is not approved for $caller")
-            }
-            db.recordClientQuery(caller)
-        }
+        enforceAccess(ctx, db, prefs)
 
         val limit = uri.getQueryParameter("limit")?.toIntOrNull()?.coerceIn(1, 500) ?: 50
         val typeFilter = IndexedType.fromKey(uri.getQueryParameter("type"))
@@ -141,6 +178,13 @@ class IndexedFilesProvider : ContentProvider() {
                             ),
                         )
                     }
+                }
+            }
+
+            CODE_PEOPLE_SYNC -> {
+                val json = db.exportPeopleSyncJson()
+                MatrixCursor(arrayOf("json")).apply {
+                    addRow(arrayOf<Any?>(json))
                 }
             }
 
@@ -235,6 +279,10 @@ class IndexedFilesProvider : ContentProvider() {
         private const val CODE_PHOTOS = 3
         private const val CODE_STATS = 4
         private const val CODE_DESCRIBE = 5
+        private const val CODE_PEOPLE_SYNC = 6
+
+        const val METHOD_EXPORT_PEOPLE_SYNC = "export_people_sync"
+        const val METHOD_IMPORT_PEOPLE_SYNC = "import_people_sync"
 
         val ITEM_COLUMNS = arrayOf(
             "id",

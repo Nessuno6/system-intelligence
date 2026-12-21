@@ -757,6 +757,188 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
     }
 
+    data class PeopleSyncImportResult(
+        val received: Int,
+        val matched: Int,
+        val created: Int,
+        val merged: Int,
+    )
+
+    /**
+     * Exports a compact, photo-free People Identity Graph JSON for end-to-end encrypted sync
+     * across devices (via Better Ecosystem Services). Only includes people with a name,
+     * relationship, hidden flag, or valid face descriptor (capped at 160 to stay well under Binder limits).
+     */
+    fun exportPeopleSyncJson(maxPeople: Int = 160): String {
+        val all = getAllPeopleWithDescriptors()
+            .filter { (p, desc) -> p.isNamed || p.isHidden || p.relationship.isNotBlank() || (desc != null && desc.isNotEmpty()) }
+            .take(maxPeople)
+        val arr = org.json.JSONArray()
+        for ((p, desc) in all) {
+            val obj = org.json.JSONObject().apply {
+                put("name", p.name)
+                put("is_named", p.isNamed)
+                put("relationship", p.relationship)
+                put("is_hidden", p.isHidden)
+                put("photo_count", p.photoCount)
+                if (desc != null && desc.isNotEmpty()) {
+                    put("dim", desc.size)
+                    put(
+                        "descriptor_b64",
+                        android.util.Base64.encodeToString(
+                            floatArrayToBytes(desc),
+                            android.util.Base64.NO_WRAP,
+                        ),
+                    )
+                }
+            }
+            arr.put(obj)
+        }
+        return org.json.JSONObject()
+            .put("version", 1)
+            .put("exported_at_ms", System.currentTimeMillis())
+            .put("people", arr)
+            .toString()
+    }
+
+    /**
+     * Imports a People Identity Graph JSON from a paired device:
+     * - Matches incoming people by exact name OR by ArcFace/MobileFaceNet centroid cosine similarity >= 0.42
+     * - Automatically applies names, relationships, hidden flags, and merges duplicate clusters
+     * - Pre-seeds named/hidden people with valid centroids even if this device hasn't seen them yet
+     */
+    fun importPeopleSyncJson(rawJson: String): PeopleSyncImportResult {
+        val root = runCatching { org.json.JSONObject(rawJson) }.getOrNull()
+            ?: return PeopleSyncImportResult(0, 0, 0, 0)
+        val arr = root.optJSONArray("people")
+            ?: return PeopleSyncImportResult(0, 0, 0, 0)
+
+        var matched = 0
+        var created = 0
+        var merged = 0
+
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val incName = obj.optString("name").trim()
+            val incIsNamed = obj.optBoolean("is_named", false) && incName.isNotEmpty()
+            val incRel = obj.optString("relationship").trim()
+            val incHidden = obj.optBoolean("is_hidden", false)
+            val incPhotoCount = obj.optInt("photo_count", 1).coerceAtLeast(1)
+            val b64 = obj.optString("descriptor_b64")
+            val incDesc = if (b64.isNotEmpty()) {
+                runCatching {
+                    bytesToFloatArray(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            // Skip completely anonymous unhidden entries with no metadata
+            if (!incIsNamed && !incHidden && incRel.isEmpty()) continue
+
+            val localAll = getAllPeopleWithDescriptors()
+            val matchedIds = LinkedHashSet<Long>()
+
+            // 1. Exact named match
+            if (incIsNamed) {
+                localAll.filter { (p, _) -> p.isNamed && p.name.equals(incName, ignoreCase = true) }
+                    .forEach { matchedIds += it.first.id }
+            }
+
+            // 2. Centroid similarity match (ArcFace 512-dim >= 0.42, MobileFaceNet 192-dim >= 0.52)
+            if (incDesc != null && incDesc.isNotEmpty()) {
+                val threshold = if (incDesc.size >= 512) 0.42 else 0.52
+                var bestId: Long? = null
+                var bestSim = threshold
+                for ((p, desc) in localAll) {
+                    if (desc == null || desc.size != incDesc.size) continue
+                    val sim = cosineSimilarity(incDesc, desc)
+                    if (sim >= bestSim) {
+                        bestSim = sim
+                        bestId = p.id
+                    }
+                }
+                if (bestId != null) matchedIds += bestId
+            }
+
+            if (matchedIds.isNotEmpty()) {
+                matched++
+                val ids = matchedIds.toList()
+                var targetId = ids.first()
+                for (extraIdx in 1 until ids.size) {
+                    targetId = mergePeople(sourcePersonId = ids[extraIdx], targetPersonId = targetId)
+                    merged++
+                }
+
+                // Apply synced metadata & blend centroid
+                val current = getAllPeopleWithDescriptors().firstOrNull { it.first.id == targetId }
+                if (current != null) {
+                    val (localPerson, localDesc) = current
+                    val db = writableDatabase
+                    db.beginTransaction()
+                    try {
+                        val cv = ContentValues()
+                        if (incIsNamed && !localPerson.isNamed) {
+                            cv.put("name", incName)
+                            cv.put("is_named", 1)
+                        }
+                        if (incRel.isNotEmpty() && localPerson.relationship.isBlank()) {
+                            cv.put("relationship", incRel)
+                        }
+                        if (incHidden && !localPerson.isHidden) {
+                            cv.put("is_hidden", 1)
+                        }
+                        val blended = blendDescriptors(localDesc, localPerson.photoCount, incDesc, incPhotoCount)
+                        if (blended != null && localDesc != null && blended.size == localDesc.size) {
+                            cv.put("descriptor", floatArrayToBytes(blended))
+                        } else if (localDesc == null && incDesc != null) {
+                            cv.put("descriptor", floatArrayToBytes(incDesc))
+                        }
+                        if (cv.size() > 0) {
+                            db.update("people", cv, "id = ?", arrayOf(targetId.toString()))
+                            val itemIds = mutableListOf<String>()
+                            db.rawQuery(
+                                "SELECT item_id FROM photo_faces WHERE person_id = ?",
+                                arrayOf(targetId.toString()),
+                            ).use { c ->
+                                while (c.moveToNext()) itemIds += c.getString(0)
+                            }
+                            for (itemId in itemIds) {
+                                refreshPhotoPeopleTags(db, itemId)
+                            }
+                        }
+                        db.setTransactionSuccessful()
+                    } finally {
+                        db.endTransaction()
+                    }
+                }
+            } else if (incDesc != null && incDesc.isNotEmpty() && (incIsNamed || incHidden)) {
+                // Pre-seed identity centroid so future face scans on this device immediately recognize them
+                val cv = ContentValues().apply {
+                    put("name", incName.ifBlank { "Hidden Person" })
+                    put("is_named", if (incIsNamed) 1 else 0)
+                    put("avatar_path", "")
+                    put("contact_uri", "")
+                    put("relationship", incRel)
+                    put("avatar_score", 0f)
+                    put("avatar_locked", 0)
+                    put("is_hidden", if (incHidden) 1 else 0)
+                    put("descriptor", floatArrayToBytes(incDesc))
+                    put("created_at_ms", System.currentTimeMillis())
+                }
+                writableDatabase.insert("people", null, cv)
+                created++
+            }
+        }
+
+        return PeopleSyncImportResult(
+            received = arr.length(),
+            matched = matched,
+            created = created,
+            merged = merged,
+        )
+    }
+
     /**
      * Keeps notification history strictly limited to the last 24 hours.
      */
