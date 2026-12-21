@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
@@ -79,6 +80,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nessuno6.systemintelligence.BuildConfig
 import com.nessuno6.systemintelligence.R
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiAction
 import com.nessuno6.systemintelligence.oneui.OneUiBottomEdgeVeil
@@ -305,6 +307,33 @@ private fun OverviewTab(
                     summary = gateSummary,
                     leadingIcon = painterResource(R.drawable.oui_ic_icon_charging),
                     leadingCircleColor = c.positive,
+                )
+                val est = state.estimate
+                val etaValue = if (state.progress.isRunning && state.progress.estimatedRemainingMs != null) {
+                    "Live ETA: ${IndexEstimator.formatDuration(state.progress.estimatedRemainingMs)} remaining"
+                } else if (est.remainingTimeMs > 0L) {
+                    "~${IndexEstimator.formatDuration(est.remainingTimeMs)} remaining (full: ~${IndexEstimator.formatDuration(est.fullIndexTimeMs)})"
+                } else if (est.inventory.totalDeviceItems > 0) {
+                    "All ${est.inventory.totalDeviceItems} files up to date (full: ~${IndexEstimator.formatDuration(est.fullIndexTimeMs)})"
+                } else {
+                    "Grant media/file permissions to measure device inventory"
+                }
+                val etaSummary = buildString {
+                    append("${est.inventory.totalPhotos} photos • ${est.inventory.totalFiles} files • ${est.pendingEmbeddingsTotal} NPU vectors pending\n")
+                    append(
+                        if (est.calibratedFromRealData) {
+                            "Calibrated from real device speed (${est.msPerPhoto.toInt()} ms/photo, ${est.msPerEmbedding.toInt()} ms/NPU vec)"
+                        } else {
+                            "SoC-calibrated estimate (${state.npuInfo.vendor.displayName}) — refines automatically after first run"
+                        },
+                    )
+                }
+                OneUiListRow(
+                    title = "Estimated Index Time",
+                    value = etaValue,
+                    summary = etaSummary,
+                    leadingIcon = rememberVectorPainter(Icons.Rounded.Schedule), // ONEUI-FALLBACK
+                    leadingCircleColor = Color(0xFF0EA5E9),
                     showDivider = false,
                 )
                 if (state.progress.isRunning) {

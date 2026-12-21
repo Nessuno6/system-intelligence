@@ -19,6 +19,8 @@ import com.nessuno6.systemintelligence.data.IndexRunRecord
 import com.nessuno6.systemintelligence.data.IndexStats
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.SearchHit
+import com.nessuno6.systemintelligence.indexer.IndexEstimate
+import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
 import com.nessuno6.systemintelligence.indexer.IndexingProgress
 import com.nessuno6.systemintelligence.npu.EmbeddingStatus
@@ -53,6 +55,7 @@ data class MainUiState(
     val npuInfo: NpuInfo = NpuAccelerator.detect(),
     val embeddingStatus: EmbeddingStatus = EmbeddingStatus(false, "Checking AICore NPU..."),
     val progress: IndexingProgress = IndexingProgress(),
+    val estimate: IndexEstimate = IndexEstimate(),
     val isCharging: Boolean = false,
     val isNightWindow: Boolean = false,
     val nightStartHour: Int = 22,
@@ -107,12 +110,14 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val runs = db.getRecentRuns(8)
             val clients = loadClientApps()
             val perms = readPermissions()
+            val estimate = IndexEstimator.estimate(ctx, db, prefs, _state.value.npuInfo)
             val charging = NighttimeScheduler.isCharging(ctx)
             val night = NighttimeScheduler.isCurrentlyNightWindow(prefs)
 
             _state.update {
                 it.copy(
                     stats = stats,
+                    estimate = estimate,
                     recentRuns = runs,
                     clientApps = clients,
                     permissions = perms,

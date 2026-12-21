@@ -122,4 +122,31 @@ class IndexPreferences(context: Context) {
     var lastUpdateCheckMs: Long
         get() = prefs.getLong("last_update_check_ms", 0L)
         set(value) = prefs.edit().putLong("last_update_check_ms", value).apply()
+
+    // Real measured per-item throughput (ms) learned from actual runs on this device
+    var measuredMsPerPhotoOcr: Float
+        get() = prefs.getFloat("ms_per_photo_ocr", -1f)
+        set(value) = prefs.edit().putFloat("ms_per_photo_ocr", value).apply()
+
+    var measuredMsPerPhotoNoOcr: Float
+        get() = prefs.getFloat("ms_per_photo_no_ocr", -1f)
+        set(value) = prefs.edit().putFloat("ms_per_photo_no_ocr", value).apply()
+
+    var measuredMsPerFile: Float
+        get() = prefs.getFloat("ms_per_file", -1f)
+        set(value) = prefs.edit().putFloat("ms_per_file", value).apply()
+
+    var measuredMsPerEmbedding: Float
+        get() = prefs.getFloat("ms_per_embedding", -1f)
+        set(value) = prefs.edit().putFloat("ms_per_embedding", value).apply()
+
+    var measuredSampleCount: Int
+        get() = prefs.getInt("measured_sample_count", 0)
+        set(value) = prefs.edit().putInt("measured_sample_count", value).apply()
+
+    fun updateTimingEma(current: Float, batchElapsedMs: Long, batchCount: Int): Float {
+        if (batchCount <= 0 || batchElapsedMs <= 0L) return current
+        val observed = (batchElapsedMs.toFloat() / batchCount.toFloat()).coerceIn(1f, 30_000f)
+        return if (current <= 0f) observed else (current * 0.65f + observed * 0.35f)
+    }
 }

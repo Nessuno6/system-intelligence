@@ -1,7 +1,10 @@
 package com.nessuno6.systemintelligence
 
 import com.nessuno6.systemintelligence.data.IndexDatabase
+import com.nessuno6.systemintelligence.indexer.DeviceInventory
+import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.npu.NpuVendor
 import com.nessuno6.systemintelligence.updater.GitHubUpdater
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import org.junit.Assert.assertArrayEquals
@@ -74,5 +77,34 @@ class SystemIntelligenceUnitTest {
         assertTrue(GitHubUpdater.isNewerVersion("1.2.0", "1.1.9"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("0.9.9", "1.0.0"))
+    }
+
+    @Test
+    fun indexEstimatorUsesRealMeasuredThroughputAndFormatsDurations() {
+        val inv = DeviceInventory(
+            totalPhotos = 1000,
+            totalFiles = 500,
+            alreadyIndexedPhotos = 400,
+            alreadyIndexedFiles = 200,
+            pendingEmbeddingsExisting = 100,
+        )
+        val est = IndexEstimator.computeEstimate(
+            inventory = inv,
+            npuVendor = NpuVendor.QUALCOMM,
+            enableOcr = true,
+            enableNpuEmbeddings = true,
+            measuredMsPerPhotoOcr = 100f,
+            measuredMsPerFile = 20f,
+            measuredMsPerEmbedding = 40f,
+            measuredSamples = 50,
+        )
+        // Remaining: 600 photos * 100ms (60s) + 300 files * 20ms (6s) + 1000 embeds * 40ms (40s) = 106,000ms
+        assertEquals(900, est.remainingItemsToScan)
+        assertEquals(1000, est.pendingEmbeddingsTotal)
+        assertEquals(106_000L, est.remainingTimeMs)
+        assertTrue(est.calibratedFromRealData)
+        assertEquals("1m 46s", IndexEstimator.formatDuration(est.remainingTimeMs))
+        assertEquals("Up to date", IndexEstimator.formatDuration(0L))
+        assertEquals("1h 5m", IndexEstimator.formatDuration(3_900_000L))
     }
 }

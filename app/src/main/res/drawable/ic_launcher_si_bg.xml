@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep sapphire-to-electric-blue Galaxy AI gradient -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="12"
+                android:startY="8"
+                android:endX="98"
+                android:endY="102"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#0E1B4D" />
+                <item android:offset="0.45" android:color="#1D4ED8" />
+                <item android:offset="0.82" android:color="#0381FE" />
+                <item android:offset="1.0" android:color="#22C3F0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft radial aurora glow in upper right -->
+    <path android:pathData="M54,54m-54,0a54,54 0,1 1,108 0a54,54 0,1 1,-108 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="76"
+                android:centerY="30"
+                android:gradientRadius="56"
+                android:type="radial">
+                <item android:offset="0.0" android:color="#5560EFFF" />
+                <item android:offset="0.55" android:color="#22387AFF" />
+                <item android:offset="1.0" android:color="#000E1B4D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle orbital index ring -->
+    <path
+        android:pathData="M54,54m-34,0a34,34 0,1 1,68 0a34,34 0,1 1,-68 0"
+        android:strokeWidth="1.2"
+        android:strokeColor="#28FFFFFF"
+        android:fillColor="#00000000" />
+</vector>

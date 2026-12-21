@@ -178,6 +178,15 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.update("indexed_items", cv, null, null)
     }
 
+    fun countPendingEmbeddings(): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM indexed_items WHERE embedding IS NULL OR embedding_dim = 0",
+            null,
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
     fun getItemsNeedingEmbeddings(limit: Int = 250): List<IndexedItem> {
         val out = mutableListOf<IndexedItem>()
         readableDatabase.rawQuery(

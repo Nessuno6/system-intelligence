@@ -34,8 +34,8 @@
     <application
         android:name=".SystemIntelligenceApp"
         android:allowBackup="true"
-        android:icon="@drawable/ic_launcher_si"
-        android:roundIcon="@drawable/ic_launcher_si"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:resizeableActivity="true"

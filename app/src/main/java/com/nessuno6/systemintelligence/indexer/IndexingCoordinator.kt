@@ -17,6 +17,7 @@ data class IndexingProgress(
     val phase: String = "Idle",
     val itemsScanned: Int = 0,
     val embeddingsGenerated: Int = 0,
+    val estimatedRemainingMs: Long? = null,
 )
 
 /**
@@ -49,21 +50,39 @@ object IndexingCoordinator {
         try {
             if (prefs.indexPhotosVideos && shouldContinue()) {
                 _progress.value = _progress.value.copy(phase = "Scanning photos, EXIF & OCR...")
-                totalScanned += PhotoVideoIndexer(appCtx, db).indexAll(
+                val photoStart = System.currentTimeMillis()
+                val photoCount = PhotoVideoIndexer(appCtx, db).indexAll(
                     enableOcr = prefs.enablePhotoOcr,
                     shouldContinue = shouldContinue,
                 ) { msg ->
                     _progress.value = _progress.value.copy(phase = msg, itemsScanned = totalScanned)
                 }
+                val photoElapsed = System.currentTimeMillis() - photoStart
+                if (photoCount > 0) {
+                    if (prefs.enablePhotoOcr) {
+                        prefs.measuredMsPerPhotoOcr = prefs.updateTimingEma(prefs.measuredMsPerPhotoOcr, photoElapsed, photoCount)
+                    } else {
+                        prefs.measuredMsPerPhotoNoOcr = prefs.updateTimingEma(prefs.measuredMsPerPhotoNoOcr, photoElapsed, photoCount)
+                    }
+                    prefs.measuredSampleCount += photoCount
+                }
+                totalScanned += photoCount
             }
 
             if (prefs.indexFilesDocs && shouldContinue()) {
                 _progress.value = _progress.value.copy(phase = "Scanning files & documents...", itemsScanned = totalScanned)
-                totalScanned += FileDocumentIndexer(appCtx, db).indexAll(
+                val fileStart = System.currentTimeMillis()
+                val fileCount = FileDocumentIndexer(appCtx, db).indexAll(
                     shouldContinue = shouldContinue,
                 ) { msg ->
                     _progress.value = _progress.value.copy(phase = msg, itemsScanned = totalScanned)
                 }
+                val fileElapsed = System.currentTimeMillis() - fileStart
+                if (fileCount > 0) {
+                    prefs.measuredMsPerFile = prefs.updateTimingEma(prefs.measuredMsPerFile, fileElapsed, fileCount)
+                    prefs.measuredSampleCount += fileCount
+                }
+                totalScanned += fileCount
             }
 
             if (prefs.indexAppsContacts && shouldContinue()) {
@@ -100,6 +119,7 @@ object IndexingCoordinator {
                         }
 
                         val pending = db.getItemsNeedingEmbeddings(limit = 300)
+                        val embedBatchStart = System.currentTimeMillis()
                         for ((idx, item) in pending.withIndex()) {
                             if (!shouldContinue()) {
                                 status = "Paused (unplugged or outside night window)"
@@ -134,12 +154,26 @@ object IndexingCoordinator {
                             }
 
                             if ((idx + 1) % 10 == 0 || idx == pending.lastIndex) {
+                                val elapsed = (System.currentTimeMillis() - embedBatchStart).coerceAtLeast(1L)
+                                val done = (idx + 1).coerceAtLeast(1)
+                                val remaining = (pending.size - done).coerceAtLeast(0)
+                                val liveEtaMs = (elapsed.toDouble() / done * remaining).toLong()
                                 _progress.value = _progress.value.copy(
-                                    phase = "NPU embedding ${idx + 1}/${pending.size} (${npuInfo.vendor.displayName})",
+                                    phase = "NPU embedding $done/${pending.size} (${npuInfo.vendor.displayName})",
                                     itemsScanned = totalScanned,
                                     embeddingsGenerated = totalEmbedded,
+                                    estimatedRemainingMs = liveEtaMs,
                                 )
                             }
+                        }
+                        if (totalEmbedded > 0) {
+                            val embedElapsed = System.currentTimeMillis() - embedBatchStart
+                            prefs.measuredMsPerEmbedding = prefs.updateTimingEma(
+                                prefs.measuredMsPerEmbedding,
+                                embedElapsed,
+                                totalEmbedded,
+                            )
+                            prefs.measuredSampleCount += totalEmbedded
                         }
                     } else {
                         status = "Completed (FTS5 index; AICore NPU unavailable)"
