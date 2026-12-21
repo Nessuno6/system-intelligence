@@ -868,19 +868,22 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("face_scanned_photos", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
-    fun getPhotosNeedingFaceScan(limit: Int = 150): List<Pair<String, String>> {
-        val out = mutableListOf<Pair<String, String>>()
+    fun getMediaNeedingFaceScan(limit: Int = 250): List<Triple<String, IndexedType, String>> {
+        val out = mutableListOf<Triple<String, IndexedType, String>>()
         readableDatabase.rawQuery(
             """
-            SELECT i.id, i.uri FROM indexed_items i
+            SELECT i.id, i.type, i.uri FROM indexed_items i
             LEFT JOIN face_scanned_photos s ON s.item_id = i.id
-            WHERE i.type = 'PHOTO' AND i.uri != '' AND s.item_id IS NULL
+            WHERE i.type IN ('PHOTO', 'VIDEO') AND i.uri != '' AND s.item_id IS NULL
             ORDER BY i.timestamp_ms DESC
             LIMIT ?
             """.trimIndent(),
             arrayOf(limit.toString()),
         ).use { c ->
-            while (c.moveToNext()) out += c.getString(0) to c.getString(1)
+            while (c.moveToNext()) {
+                val t = IndexedType.fromKey(c.getString(1)) ?: IndexedType.PHOTO
+                out += Triple(c.getString(0), t, c.getString(2))
+            }
         }
         return out
     }

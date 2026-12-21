@@ -2,6 +2,7 @@ package com.nessuno6.systemintelligence.indexer
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
@@ -158,9 +159,9 @@ object IndexingCoordinator {
                 totalScanned += CalendarIndexer(appCtx, db).indexAll(canContinue)
             }
 
-            // High-precision ArcFace ResNet-50 (512-dim) face recognition backfill + avatar self-healing
+            // High-precision ArcFace ResNet-50 (512-dim) face recognition backfill for BOTH photos and videos
             if (runPhotos && prefs.enableFaceDetection && canContinue()) {
-                val pendingFaces = db.getPhotosNeedingFaceScan(limit = 250)
+                val pendingMedia = db.getMediaNeedingFaceScan(limit = 250)
                 ArcFaceEngine(appCtx).use { arcFace ->
                     val arcReady = arcFace.ensureReady()
                     val fallbackFaceNet = if (!arcReady) MobileFaceNetEngine(appCtx).also { it.ensureReady() } else null
@@ -168,35 +169,70 @@ object IndexingCoordinator {
                         val activeLabel = if (arcReady) arcFace.backendLabel else (fallbackFaceNet?.backendLabel ?: "Face Recognition")
                         FaceIndexer(appCtx, db, arcFace.takeIf { arcReady }, fallbackFaceNet).use { faceIndexer ->
                             faceIndexer.repairEmptyAvatars()
-                            if (pendingFaces.isNotEmpty()) {
+                            if (pendingMedia.isNotEmpty()) {
                                 updateProgress(
-                                    "$activeLabel: scanning ${pendingFaces.size} photos...",
+                                    "$activeLabel: scanning ${pendingMedia.size} photos & videos...",
                                     totalScanned,
                                     totalEmbedded,
                                 )
-                                for ((idx, pair) in pendingFaces.withIndex()) {
+                                for ((idx, entry) in pendingMedia.withIndex()) {
                                     if (!canContinue()) break
-                                    val (itemId, uriStr) = pair
-                                    runCatching {
-                                        val uri = Uri.parse(uriStr)
-                                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                        appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                                        var sample = 1
-                                        while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
-                                        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                                        val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                                        if (bmp != null) {
-                                            try {
-                                                faceIndexer.indexFacesInBitmap(itemId, bmp)
-                                            } finally {
-                                                bmp.recycle()
+                                    val (itemId, mediaType, uriStr) = entry
+                                    val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
+                                    if (uri != null) {
+                                        if (mediaType == IndexedType.VIDEO) {
+                                            runCatching {
+                                                val retriever = MediaMetadataRetriever()
+                                                try {
+                                                    retriever.setDataSource(appCtx, uri)
+                                                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                                        ?.toLongOrNull() ?: 0L
+                                                    val sampleTimesUs = if (durMs > 1500L) {
+                                                        listOf(
+                                                            (durMs * 150L),  // 15%
+                                                            (durMs * 450L),  // 45%
+                                                            (durMs * 750L),  // 75%
+                                                        )
+                                                    } else {
+                                                        listOf(0L)
+                                                    }
+                                                    for (tUs in sampleTimesUs) {
+                                                        if (!canContinue()) break
+                                                        val frame = retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                                        if (frame != null) {
+                                                            try {
+                                                                faceIndexer.indexFacesInBitmap(itemId, frame)
+                                                            } finally {
+                                                                if (!frame.isRecycled) frame.recycle()
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    runCatching { retriever.release() }
+                                                }
+                                            }
+                                        } else {
+                                            runCatching {
+                                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                                appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                                                var sample = 1
+                                                while (bounds.outWidth / sample > 1536 || bounds.outHeight / sample > 1536) sample *= 2
+                                                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                                                val bmp = appCtx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                                                if (bmp != null) {
+                                                    try {
+                                                        faceIndexer.indexFacesInBitmap(itemId, bmp)
+                                                    } finally {
+                                                        bmp.recycle()
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                     db.markPhotoFaceScanned(itemId)
-                                    if ((idx + 1) % 10 == 0 || idx == pendingFaces.lastIndex) {
+                                    if ((idx + 1) % 10 == 0 || idx == pendingMedia.lastIndex) {
                                         updateProgress(
-                                            "$activeLabel: ${idx + 1}/${pendingFaces.size} photos",
+                                            "$activeLabel: ${idx + 1}/${pendingMedia.size} media",
                                             totalScanned,
                                             totalEmbedded,
                                         )

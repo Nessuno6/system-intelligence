@@ -1,9 +1,14 @@
 package com.nessuno6.systemintelligence.ui
 
 import android.Manifest
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.core.graphics.drawable.toBitmap
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -57,6 +62,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
@@ -69,6 +75,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -79,10 +86,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,6 +127,8 @@ import com.nessuno6.systemintelligence.oneui.recoilClickable
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -168,29 +179,35 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                         selectedTab = selectedTab,
                         state = state,
                         viewModel = viewModel,
-                        bottomBar = null,
+                        hasFloatingBottomBar = false,
                         onOpenDeveloperOptions = { showDeveloperOptions = true },
                     )
                 }
             }
         } else {
+            // Keep OneUiFloatingBottomBar mounted OUTSIDE tab switching so its sliding
+            // glass capsule, recoil pulse, and per-tab icon animations play smoothly!
             val hazeState = remember { HazeState() }
-            TabContent(
-                selectedTab = selectedTab,
-                state = state,
-                viewModel = viewModel,
-                hazeState = hazeState,
-                bottomBar = { mod ->
-                    OneUiFloatingBottomBar(
-                        items = navItems,
-                        selectedIndex = selectedTab,
-                        onSelect = { selectedTab = it },
-                        hazeState = hazeState,
-                        modifier = mod,
-                    )
-                },
-                onOpenDeveloperOptions = { showDeveloperOptions = true },
-            )
+            Box(Modifier.fillMaxSize()) {
+                TabContent(
+                    selectedTab = selectedTab,
+                    state = state,
+                    viewModel = viewModel,
+                    hazeState = hazeState,
+                    hasFloatingBottomBar = true,
+                    onOpenDeveloperOptions = { showDeveloperOptions = true },
+                )
+                OneUiFloatingBottomBar(
+                    items = navItems,
+                    selectedIndex = selectedTab,
+                    onSelect = { selectedTab = it },
+                    hazeState = hazeState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = OneUiDimens.BottomNavOffset),
+                )
+            }
         }
 
         state.inspectingPerson?.let { person ->
@@ -264,14 +281,20 @@ private fun TabContent(
     state: MainUiState,
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState = remember { HazeState() },
-    bottomBar: (@Composable (Modifier) -> Unit)?,
+    hasFloatingBottomBar: Boolean,
     onOpenDeveloperOptions: () -> Unit,
 ) {
+    // Pass an empty spacer slot to OneUiHeroScaffold when the persistent floating bottom bar is mounted above
+    val spacerBar: (@Composable (Modifier) -> Unit)? = if (hasFloatingBottomBar) {
+        { mod -> Spacer(mod.height(OneUiDimens.BottomNavHeight)) }
+    } else {
+        null
+    }
     when (selectedTab) {
-        0 -> HomeTab(state, viewModel, hazeState, bottomBar)
-        1 -> SearchTab(state, viewModel, hazeState, bottomBar)
-        2 -> PrivacyTab(state, viewModel, hazeState, bottomBar)
-        else -> SettingsTab(state, viewModel, hazeState, bottomBar, onOpenDeveloperOptions)
+        0 -> HomeTab(state, viewModel, hazeState, spacerBar)
+        1 -> SearchTab(state, viewModel, hazeState, hasFloatingBottomBar)
+        2 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
+        else -> SettingsTab(state, viewModel, hazeState, spacerBar, onOpenDeveloperOptions)
     }
 }
 
@@ -451,6 +474,57 @@ private fun HomeTab(
             )
         }
 
+        // 4. Easy-mode What's Indexed summary & simple toggles right on Home
+        item {
+            val counts = state.stats.countsByType
+            OneUiSectionLabel("WHAT'S INDEXED")
+            OneUiCardGroup {
+                EasySourceRow(
+                    title = "Photos & Videos",
+                    count = (counts[IndexedType.PHOTO] ?: 0) + (counts[IndexedType.VIDEO] ?: 0),
+                    icon = rememberVectorPainter(Icons.Rounded.PhotoLibrary), // ONEUI-FALLBACK
+                    circleColor = Color(0xFF387AFF),
+                    checked = state.indexPhotosVideos,
+                ) { viewModel.setSourceEnabled("photos", it) }
+                EasySourceRow(
+                    title = "Files & Documents",
+                    count = counts[IndexedType.FILE] ?: 0,
+                    icon = rememberVectorPainter(Icons.Rounded.Description), // ONEUI-FALLBACK
+                    circleColor = Color(0xFF25B871),
+                    checked = state.indexFilesDocs,
+                ) { viewModel.setSourceEnabled("files", it) }
+                EasySourceRow(
+                    title = "Apps",
+                    count = counts[IndexedType.APP] ?: 0,
+                    icon = rememberVectorPainter(Icons.Rounded.Apps), // ONEUI-FALLBACK
+                    circleColor = Color(0xFF8B5CF6),
+                    checked = state.indexApps,
+                ) { viewModel.setSourceEnabled("apps", it) }
+                EasySourceRow(
+                    title = "Contacts",
+                    count = counts[IndexedType.CONTACT] ?: 0,
+                    icon = rememberVectorPainter(Icons.Rounded.Face), // ONEUI-FALLBACK
+                    circleColor = Color(0xFF0EA5E9),
+                    checked = state.indexContacts,
+                ) { viewModel.setSourceEnabled("contacts", it) }
+                EasySourceRow(
+                    title = "24-Hour Notifications",
+                    count = counts[IndexedType.NOTIFICATION] ?: 0,
+                    icon = rememberVectorPainter(Icons.Rounded.Notifications), // ONEUI-FALLBACK
+                    circleColor = Color(0xFFF59E1B),
+                    checked = state.indexNotifications24h,
+                ) { viewModel.setSourceEnabled("notif24", it) }
+                EasySourceRow(
+                    title = "Calendar",
+                    count = counts[IndexedType.CALENDAR] ?: 0,
+                    icon = rememberVectorPainter(Icons.Rounded.CalendarMonth), // ONEUI-FALLBACK
+                    circleColor = Color(0xFFE8453C),
+                    checked = state.indexCalendar,
+                    showDivider = false,
+                ) { viewModel.setSourceEnabled("calendar", it) }
+            }
+        }
+
         // 3. Permissions card — only shown while any permission is still missing
         val p = state.permissions
         if (!p.mediaImages || !p.allFiles || !p.contacts || !p.calendar || !p.notificationListener) {
@@ -498,11 +572,11 @@ private fun SearchTab(
     state: MainUiState,
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState,
-    bottomBar: (@Composable (Modifier) -> Unit)?,
+    hasFloatingBottomBar: Boolean,
 ) {
     val c = OneUi.colors
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val bottomChromeHeight = if (bottomBar != null) {
+    val bottomChromeHeight = if (hasFloatingBottomBar) {
         OneUiDimens.BottomNavHeight + OneUiDimens.BottomNavOffset + OneUiDimens.InputPillHeight + 32.dp
     } else {
         OneUiDimens.InputPillHeight + 28.dp
@@ -575,19 +649,8 @@ private fun SearchTab(
                     OneUiCardGroup {
                         state.searchResults.forEachIndexed { idx, hit ->
                             val item = hit.item
-                            val icon = when (item.type) {
-                                IndexedType.PHOTO -> rememberVectorPainter(Icons.Rounded.PhotoLibrary) // ONEUI-FALLBACK
-                                IndexedType.VIDEO -> rememberVectorPainter(Icons.Rounded.VideoLibrary) // ONEUI-FALLBACK
-                                IndexedType.FILE -> rememberVectorPainter(Icons.Rounded.Description) // ONEUI-FALLBACK
-                                IndexedType.APP -> rememberVectorPainter(Icons.Rounded.Apps) // ONEUI-FALLBACK
-                                IndexedType.CALENDAR -> rememberVectorPainter(Icons.Rounded.CalendarMonth) // ONEUI-FALLBACK
-                                IndexedType.NOTIFICATION -> rememberVectorPainter(Icons.Rounded.Notifications) // ONEUI-FALLBACK
-                                IndexedType.CONTACT -> rememberVectorPainter(Icons.Rounded.Home) // ONEUI-FALLBACK
-                            }
-                            OneUiListRow(
-                                title = item.title,
-                                summary = item.shortDescription.ifBlank { item.subtitle },
-                                leadingIcon = icon,
+                            SearchResultRow(
+                                item = item,
                                 showDivider = idx != state.searchResults.lastIndex,
                                 onClick = { viewModel.openIndexedItem(hit) },
                             )
@@ -639,8 +702,8 @@ private fun SearchTab(
                 }
             }
             Spacer(Modifier.height(10.dp))
-            if (bottomBar != null) {
-                bottomBar(Modifier.padding(bottom = OneUiDimens.BottomNavOffset))
+            if (hasFloatingBottomBar) {
+                Spacer(Modifier.height(OneUiDimens.BottomNavHeight + OneUiDimens.BottomNavOffset))
             } else {
                 Spacer(Modifier.height(12.dp))
             }
@@ -1085,6 +1148,184 @@ private fun PeopleStripCard(
         )
     }
 }
+
+@Composable
+private fun EasySourceRow(
+    title: String,
+    count: Int,
+    icon: androidx.compose.ui.graphics.painter.Painter,
+    circleColor: Color,
+    checked: Boolean,
+    showDivider: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val c = OneUi.colors
+    OneUiListRow(
+        title = title,
+        summary = "$count indexed",
+        leadingIcon = icon,
+        leadingCircleColor = circleColor,
+        showDivider = showDivider,
+        trailing = {
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(checkedTrackColor = c.accent),
+            )
+        },
+        onClick = { onCheckedChange(!checked) },
+    )
+}
+
+@Composable
+private fun SearchResultRow(
+    item: IndexedItem,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = OneUi.colors
+    val context = LocalContext.current
+    var thumb by remember(item.id, item.uri) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(item.id, item.uri, item.type) {
+        thumb = when (item.type) {
+            IndexedType.PHOTO -> loadSmallPhotoThumb(context, item.uri)
+            IndexedType.VIDEO -> loadSmallVideoThumb(context, item.uri)
+            IndexedType.APP -> loadSmallAppIcon(context, item.path)
+            else -> null
+        }
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = OneUiDimens.ListRowDouble)
+                .recoilClickable(RecoilKind.List, androidx.compose.ui.graphics.RectangleShape, onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(if (item.type == IndexedType.PHOTO || item.type == IndexedType.VIDEO) OneUiShapes.Thumb else CircleShape)
+                    .background(
+                        when (item.type) {
+                            IndexedType.PHOTO, IndexedType.VIDEO, IndexedType.APP -> c.surfaceContainer
+                            IndexedType.FILE -> Color(0xFF25B871)
+                            IndexedType.CONTACT -> Color(0xFF0EA5E9)
+                            IndexedType.CALENDAR -> Color(0xFFE8453C)
+                            IndexedType.NOTIFICATION -> Color(0xFFF59E1B)
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                val img = thumb
+                if (img != null) {
+                    Image(
+                        bitmap = img,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (item.type == IndexedType.VIDEO) {
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x99000000)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(12.dp)) // ONEUI-FALLBACK
+                        }
+                    }
+                } else {
+                    val fallbackIcon = when (item.type) {
+                        IndexedType.PHOTO -> Icons.Rounded.PhotoLibrary // ONEUI-FALLBACK
+                        IndexedType.VIDEO -> Icons.Rounded.VideoLibrary // ONEUI-FALLBACK
+                        IndexedType.FILE -> Icons.Rounded.Description // ONEUI-FALLBACK
+                        IndexedType.APP -> Icons.Rounded.Apps // ONEUI-FALLBACK
+                        IndexedType.CALENDAR -> Icons.Rounded.CalendarMonth // ONEUI-FALLBACK
+                        IndexedType.NOTIFICATION -> Icons.Rounded.Notifications // ONEUI-FALLBACK
+                        IndexedType.CONTACT -> Icons.Rounded.Face // ONEUI-FALLBACK
+                    }
+                    val tint = if (item.type == IndexedType.PHOTO || item.type == IndexedType.VIDEO || item.type == IndexedType.APP) {
+                        c.onSurfaceVariant
+                    } else {
+                        Color.White
+                    }
+                    Icon(fallbackIcon, null, tint = tint, modifier = Modifier.size(20.dp))
+                }
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    style = OneUi.type.listPrimary,
+                    color = c.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val desc = item.shortDescription.ifBlank { item.subtitle }
+                if (desc.isNotBlank()) {
+                    Text(
+                        text = desc,
+                        style = OneUi.type.listSecondary,
+                        color = c.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (showDivider) {
+            androidx.compose.material3.HorizontalDivider(
+                Modifier.padding(start = 70.dp, end = 16.dp),
+                thickness = 0.5.dp,
+                color = c.divider,
+            )
+        }
+    }
+}
+
+private suspend fun loadSmallPhotoThumb(context: Context, uriStr: String): ImageBitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(uriStr)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (bounds.outWidth / sample > 128 || bounds.outHeight / sample > 128) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)?.asImageBitmap()
+            }
+        }.getOrNull()
+    }
+
+private suspend fun loadSmallVideoThumb(context: Context, uriStr: String): ImageBitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, Uri.parse(uriStr))
+                val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return@runCatching null
+                val scaled = Bitmap.createScaledBitmap(frame, 128, 128, true)
+                if (scaled !== frame && !frame.isRecycled) frame.recycle()
+                scaled.asImageBitmap()
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }.getOrNull()
+    }
+
+private suspend fun loadSmallAppIcon(context: Context, pkg: String): ImageBitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val drawable = context.packageManager.getApplicationIcon(pkg)
+            drawable.toBitmap(width = 96, height = 96).asImageBitmap()
+        }.getOrNull()
+    }
 
 @Composable
 private fun ToggleRow(

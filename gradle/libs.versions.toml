@@ -20,7 +20,7 @@ mlkitFaceDetection = "16.1.7"
 mlkitGenAiEmbedding = "1.0.0-alpha2"
 mlkitGenAiPrompt = "1.0.0-beta4"
 mlkitTextRecognition = "16.0.1"
-onnxruntime = "1.20.0"
+onnxruntime = "1.22.0"
 workManager = "2.10.1"
 
 [libraries]
