@@ -170,34 +170,131 @@ class FaceIndexer(
     }
 
     suspend fun repairEmptyAvatars() {
-        val broken = db.getPeople(includeSingleDayUnnamed = true, includeHidden = true).filter { p ->
+        val broken = db.getAllPeopleWithDescriptors().filter { (p, _) ->
             val f = p.avatarPath.takeIf { it.isNotBlank() }?.let(::File)
             f == null || !f.exists() || f.length() == 0L
         }
         if (broken.isEmpty()) return
-        for (person in broken) {
-            recropPersonAvatarUpright(person, preserveLock = person.avatarLocked)
+        for ((person, desc) in broken) {
+            recropPersonAvatarUpright(person, desc, preserveLock = person.avatarLocked)
         }
     }
 
     /**
-     * Re-crops every existing person's avatar from their best linked photo using EXIF uprighting
-     * and eye-leveling rotation so previously sideways avatars become perfectly upright while
-     * preserving names, relationships, merges, and hidden status.
+     * Re-crops every existing person's avatar from their best linked photo using EXIF uprighting,
+     * exact ArcFace/MobileFaceNet identity matching (never picking the wrong person in group photos),
+     * and eye-leveling rotation. Falls back to 0/90/180/270 rotation directly on the existing avatar
+     * if no linked photo yields a confident identity match.
      */
     suspend fun repairAllAvatarsUpright(): Int {
         val all = db.getAllPeopleWithDescriptors()
         var repaired = 0
-        for ((person, _) in all) {
-            if (recropPersonAvatarUpright(person, preserveLock = person.avatarLocked)) {
+        for ((person, storedDesc) in all) {
+            if (recropPersonAvatarUpright(person, storedDesc, preserveLock = person.avatarLocked)) {
                 repaired++
             }
         }
         return repaired
     }
 
-    private suspend fun recropPersonAvatarUpright(person: PersonCluster, preserveLock: Boolean): Boolean {
-        val photos = db.getPhotosForPerson(person.id, limit = 5)
+    private suspend fun matchTargetFaceInBitmap(
+        bmp: Bitmap,
+        faces: List<Face>,
+        storedDesc: FloatArray?,
+    ): Face? {
+        if (faces.isEmpty()) return null
+        if (storedDesc == null || storedDesc.isEmpty()) {
+            return if (faces.size == 1) faces.first() else null
+        }
+        val useArcFace = storedDesc.size >= 512 && arcFace?.ensureReady() == true
+        val useFallback = !useArcFace && storedDesc.size < 512 && fallbackFaceNet?.ensureReady() == true
+        if (!useArcFace && !useFallback) {
+            // Cannot verify identity in a group photo without the matching embedder
+            return if (faces.size == 1) faces.first() else null
+        }
+
+        var bestFace: Face? = null
+        var bestSim = if (useArcFace) 0.34 else 0.45
+        for (face in faces.take(10)) {
+            val aligned = ArcFaceEngine.alignFace5Point(bmp, face) ?: continue
+            try {
+                val emb = if (useArcFace) {
+                    arcFace?.embedAlignedFace(aligned)
+                } else {
+                    fallbackFaceNet?.embedFace(aligned)
+                } ?: continue
+                if (emb.size != storedDesc.size) continue
+                val sim = IndexDatabase.cosineSimilarity(emb, storedDesc)
+                if (sim >= bestSim) {
+                    bestSim = sim
+                    bestFace = face
+                }
+            } finally {
+                if (!aligned.isRecycled) aligned.recycle()
+            }
+        }
+        return bestFace
+    }
+
+    /**
+     * Tests 0°, 90°, 180°, 270° rotations on an existing avatar bitmap and rotates + eye-levels it
+     * upright if ML Kit detects a face in one of the upright orientations.
+     */
+    private suspend fun straightenExistingAvatar(avatarPath: String): Bitmap? {
+        val f = avatarPath.takeIf { it.isNotBlank() }?.let(::File) ?: return null
+        if (!f.exists() || f.length() == 0L) return null
+        val base = runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() ?: return null
+        try {
+            var bestRot = 0
+            var bestFace: Face? = null
+            var bestScore = -1f
+            for (deg in intArrayOf(0, 90, 270, 180)) {
+                val candidate = if (deg == 0) {
+                    base
+                } else {
+                    val m = Matrix().apply { postRotate(deg.toFloat()) }
+                    Bitmap.createBitmap(base, 0, 0, base.width, base.height, m, true)
+                }
+                try {
+                    val faces = runCatching {
+                        detector.process(InputImage.fromBitmap(candidate, 0)).await()
+                    }.getOrDefault(emptyList())
+                    val face = faces.maxByOrNull { computeFaceQualityScore(it) }
+                    if (face != null) {
+                        val score = computeFaceQualityScore(face) + if (deg == 0) 3f else 0f
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestRot = deg
+                            bestFace = face
+                        }
+                    }
+                } finally {
+                    if (candidate !== base && !candidate.isRecycled) candidate.recycle()
+                }
+            }
+            val face = bestFace ?: return null
+            val upright = if (bestRot == 0) {
+                base.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                val m = Matrix().apply { postRotate(bestRot.toFloat()) }
+                Bitmap.createBitmap(base, 0, 0, base.width, base.height, m, true)
+            }
+            return try {
+                cropHighResPortrait(upright, face) ?: upright.copy(Bitmap.Config.ARGB_8888, false)
+            } finally {
+                if (!upright.isRecycled) upright.recycle()
+            }
+        } finally {
+            if (!base.isRecycled) base.recycle()
+        }
+    }
+
+    private suspend fun recropPersonAvatarUpright(
+        person: PersonCluster,
+        storedDesc: FloatArray?,
+        preserveLock: Boolean,
+    ): Boolean {
+        val photos = db.getPhotosForPerson(person.id, limit = 8)
         var bestBmp: Bitmap? = null
         var bestScore = -1f
 
@@ -208,10 +305,10 @@ class FaceIndexer(
                 val faces = runCatching {
                     detector.process(InputImage.fromBitmap(bmp, 0)).await()
                 }.getOrDefault(emptyList())
-                val bestFace = faces.maxByOrNull { computeFaceQualityScore(it) } ?: continue
-                val score = computeFaceQualityScore(bestFace)
+                val matchedFace = matchTargetFaceInBitmap(bmp, faces, storedDesc) ?: continue
+                val score = computeFaceQualityScore(matchedFace)
                 if (score > bestScore) {
-                    val crop = cropHighResPortrait(bmp, bestFace)
+                    val crop = cropHighResPortrait(bmp, matchedFace)
                     if (crop != null) {
                         bestBmp?.let { if (!it.isRecycled) it.recycle() }
                         bestBmp = crop
@@ -223,7 +320,7 @@ class FaceIndexer(
             }
         }
 
-        val finalCrop = bestBmp ?: return false
+        val finalCrop = bestBmp ?: straightenExistingAvatar(person.avatarPath) ?: return false
         return try {
             val outFile = File(facesDir, "upright_${System.currentTimeMillis()}_p${person.id}.jpg")
             if (saveCropJpeg(finalCrop, outFile)) {
@@ -248,17 +345,19 @@ class FaceIndexer(
 
     /**
      * Manually sets a high-resolution 512x512 upright & eye-leveled portrait cropped from [photoUriStr]
-     * as the locked cover photo for [personId] so automatic scans never overwrite the user's choice.
+     * as the locked cover photo for [personId], matching [personId]'s stored descriptor in group photos.
      */
     suspend fun setCustomCoverFromUri(personId: Long, photoUriStr: String): Boolean {
         val uri = runCatching { Uri.parse(photoUriStr) }.getOrNull() ?: return false
         val bmp = decodeUprightBitmap(context, uri, 1536) ?: return false
+        val storedDesc = db.getAllPeopleWithDescriptors().firstOrNull { it.first.id == personId }?.second
 
         try {
             val faces = runCatching {
                 detector.process(InputImage.fromBitmap(bmp, 0)).await()
             }.getOrDefault(emptyList())
-            val bestFace = faces.maxByOrNull { computeFaceQualityScore(it) }
+            val bestFace = matchTargetFaceInBitmap(bmp, faces, storedDesc)
+                ?: faces.maxByOrNull { computeFaceQualityScore(it) }
             val portrait = if (bestFace != null) {
                 cropHighResPortrait(bmp, bestFace)
             } else {

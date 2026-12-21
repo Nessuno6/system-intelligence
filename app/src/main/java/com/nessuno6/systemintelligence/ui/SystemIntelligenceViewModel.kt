@@ -132,14 +132,21 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun repairRotatedAvatarsOnce() {
-        if (prefs.avatarsUprightedV2) return
+        if (prefs.avatarsUprightedV3) return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                FaceIndexer(ctx, db).use { indexer ->
-                    indexer.repairAllAvatarsUpright()
+                val arcFace = com.nessuno6.systemintelligence.npu.ArcFaceEngine(ctx)
+                val fallback = com.nessuno6.systemintelligence.npu.MobileFaceNetEngine(ctx)
+                try {
+                    FaceIndexer(ctx, db, arcFace, fallback).use { indexer ->
+                        indexer.repairAllAvatarsUpright()
+                    }
+                    prefs.avatarsUprightedV3 = true
+                    refreshAll()
+                } finally {
+                    arcFace.close()
+                    fallback.close()
                 }
-                prefs.avatarsUprightedV2 = true
-                refreshAll()
             }
         }
     }
@@ -336,8 +343,15 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPersonCoverPhoto(personId: Long, photoUri: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            FaceIndexer(ctx, db).use { indexer ->
-                indexer.setCustomCoverFromUri(personId, photoUri)
+            val arcFace = com.nessuno6.systemintelligence.npu.ArcFaceEngine(ctx)
+            val fallback = com.nessuno6.systemintelligence.npu.MobileFaceNetEngine(ctx)
+            try {
+                FaceIndexer(ctx, db, arcFace, fallback).use { indexer ->
+                    indexer.setCustomCoverFromUri(personId, photoUri)
+                }
+            } finally {
+                arcFace.close()
+                fallback.close()
             }
             val people = db.getPeople(includeSingleDayUnnamed = prefs.showSingleDayFaces)
             val updatedPerson = people.firstOrNull { it.id == personId }
