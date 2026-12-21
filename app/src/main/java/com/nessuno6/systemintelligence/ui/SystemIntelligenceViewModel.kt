@@ -519,6 +519,14 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun resetAllContactLinks() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.resetAllContactLinks()
+            _state.update { it.copy(inspectingPerson = null, inspectingPersonPhotos = emptyList()) }
+            refreshAll()
+        }
+    }
+
     fun checkForUpdates() {
         viewModelScope.launch {
             _state.update { it.copy(isCheckingUpdate = true, updateCheckMessage = "Checking GitHub Releases...") }

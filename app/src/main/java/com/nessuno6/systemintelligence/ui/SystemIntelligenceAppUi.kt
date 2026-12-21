@@ -222,12 +222,14 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 linkedPhotos = state.inspectingPersonPhotos,
                 candidatePhotos = state.candidatePhotosToAdd,
                 otherPeople = state.people.filter { it.id != person.id },
+                contacts = state.contacts,
                 onDismiss = { viewModel.closePersonGallery() },
                 onOpenPhoto = { hit -> viewModel.openIndexedItem(hit) },
                 onRemovePhoto = { itemId -> viewModel.removePhotoFromPerson(itemId, person.id) },
                 onAddPhoto = { itemId -> viewModel.addPhotoToPerson(itemId, person.id) },
                 onSetCoverPhoto = { photoUri -> viewModel.setPersonCoverPhoto(person.id, photoUri) },
                 onMergeWithPerson = { otherId -> viewModel.mergePeople(sourcePersonId = otherId, targetPersonId = person.id) },
+                onRenamePerson = { name, contactUri, rel -> viewModel.renamePerson(person.id, name, contactUri, rel) },
                 onHidePerson = { viewModel.setPersonHidden(person.id, true) },
             )
         }
@@ -857,13 +859,9 @@ private fun PeopleTab(
     }
 
     renamingPerson?.let { person ->
-        RenameAndLinkPersonDialog(
+        OneUiPersonEditDialog(
             person = person,
             contacts = state.contacts,
-            draftName = draftName,
-            onDraftNameChange = { draftName = it },
-            draftRelationship = draftRelationship,
-            onDraftRelationshipChange = { draftRelationship = it },
             onDismiss = { renamingPerson = null },
             onSave = { name, contactUri, rel ->
                 viewModel.renamePerson(person.id, name, contactUri, rel)
@@ -1410,13 +1408,9 @@ private fun PeopleStripCard(
     }
 
     renamingPerson?.let { person ->
-        RenameAndLinkPersonDialog(
+        OneUiPersonEditDialog(
             person = person,
             contacts = contacts,
-            draftName = draftName,
-            onDraftNameChange = { draftName = it },
-            draftRelationship = draftRelationship,
-            onDraftRelationshipChange = { draftRelationship = it },
             onDismiss = { renamingPerson = null },
             onSave = { name, contactUri, rel ->
                 onRenamePerson(person.id, name, contactUri, rel)

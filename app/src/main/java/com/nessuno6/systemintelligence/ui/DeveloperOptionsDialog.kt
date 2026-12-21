@@ -199,12 +199,27 @@ fun DeveloperOptionsDialog(
                             viewModel.setSourceEnabled("npu", it)
                         }
                         Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OneUiTextButton("Rebuild NPU Vectors") { viewModel.clearVectorsAndReindex() }
                             OneUiTextButton("Re-cluster Faces") { viewModel.resetAndReclusterFaces() }
                         }
+                        OneUiListRow(
+                            title = "Reset all contact links",
+                            summary = "Clear all linked contacts, names, and relationships while keeping detected faces",
+                            showDivider = false,
+                            trailing = {
+                                OneUiTextButton("Reset") {
+                                    viewModel.resetAllContactLinks()
+                                    Toast.makeText(context, "All contact links reset", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onClick = {
+                                viewModel.resetAllContactLinks()
+                                Toast.makeText(context, "All contact links reset", Toast.LENGTH_SHORT).show()
+                            },
+                        )
                     }
                 }
 

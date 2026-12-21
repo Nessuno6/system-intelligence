@@ -757,6 +757,36 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.update("people", cv, "id = ?", arrayOf(personId.toString()))
     }
 
+    /**
+     * Resets all contact links, names, and relationships across all People clusters
+     * without deleting face clusters or requiring a full photo re-scan.
+     */
+    fun resetAllContactLinks() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                """
+                UPDATE people
+                SET name = 'Person ' || id,
+                    is_named = 0,
+                    contact_uri = '',
+                    relationship = ''
+                """.trimIndent(),
+            )
+            val itemIds = mutableListOf<String>()
+            db.rawQuery("SELECT DISTINCT item_id FROM photo_faces", null).use { c ->
+                while (c.moveToNext()) itemIds += c.getString(0)
+            }
+            for (itemId in itemIds) {
+                refreshPhotoPeopleTags(db, itemId)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     data class PeopleSyncImportResult(
         val received: Int,
         val matched: Int,
