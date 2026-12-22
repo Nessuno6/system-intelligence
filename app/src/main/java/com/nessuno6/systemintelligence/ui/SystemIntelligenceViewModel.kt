@@ -36,6 +36,7 @@ import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.LocalLlmSpec
 import com.nessuno6.systemintelligence.npu.LocalLlmUiState
 import com.nessuno6.systemintelligence.npu.ModelDownloadPlan
+import com.nessuno6.systemintelligence.npu.ModelDownloadService
 import com.nessuno6.systemintelligence.npu.ModelSetupEstimator
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
@@ -226,7 +227,15 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(aiCorePrompt = it.aiCorePrompt.copy(label = "Downloading…", isDownloading = true))
             }
-            AiCorePromptEngine.downloadIfNeeded()
+            ModelDownloadService.postAuxProgress(ctx, "Downloading AICore model", "Starting…", null)
+            try {
+                AiCorePromptEngine.downloadIfNeeded { bytes ->
+                    val mb = bytes / (1024 * 1024)
+                    ModelDownloadService.postAuxProgress(ctx, "Downloading AICore model", "$mb MB downloaded", null)
+                }
+            } finally {
+                ModelDownloadService.clearAuxProgress(ctx)
+            }
             val refreshed = AiCorePromptEngine.inspectStatus()
             _state.update { it.copy(aiCorePrompt = refreshed) }
         }
@@ -242,10 +251,16 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     modelDownloadStatus = "Preparing model download...",
                 )
             }
-            val arcFaceDownloaded = ModelSetupEstimator.downloadAllPending(ctx) { prog, label ->
-                _state.update {
-                    it.copy(modelDownloadProgress = prog, modelDownloadStatus = label)
+            ModelDownloadService.postAuxProgress(ctx, "Downloading on-device models", "Preparing…", null)
+            val arcFaceDownloaded = try {
+                ModelSetupEstimator.downloadAllPending(ctx) { prog, label ->
+                    ModelDownloadService.postAuxProgress(ctx, "Downloading on-device models", label, prog)
+                    _state.update {
+                        it.copy(modelDownloadProgress = prog, modelDownloadStatus = label)
+                    }
                 }
+            } finally {
+                ModelDownloadService.clearAuxProgress(ctx)
             }
             if (arcFaceDownloaded) {
                 // Clear old 192-dim MobileFaceNet clusters so ArcFace ResNet-50 512-dim builds fresh accurate clusters
@@ -722,7 +737,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelLocalLlmDownload() {
-        LocalLlmManager.cancelDownload()
+        LocalLlmManager.cancelDownload(ctx)
     }
 
     fun deleteLocalLlm(spec: LocalLlmSpec) {

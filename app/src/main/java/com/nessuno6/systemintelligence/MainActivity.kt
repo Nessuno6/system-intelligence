@@ -1,9 +1,13 @@
 package com.nessuno6.systemintelligence
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
@@ -47,9 +51,18 @@ import com.nessuno6.systemintelligence.ui.SystemIntelligenceViewModel
 
 class MainActivity : FragmentActivity() {
 
+    private val requestNotifPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Permission result handled automatically by ModelDownloadService */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         setContent {
             OneUiTheme {
                 val vm: SystemIntelligenceViewModel = viewModel()

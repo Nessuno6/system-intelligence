@@ -79,7 +79,16 @@ object LocalLlmManager {
     private var engine: Engine? = null
     private var loadedPath: String? = null
     private var loadedModelId: String? = null
-    private var downloadJob: Job? = null
+    @Volatile
+    private var cancelRequested: Boolean = false
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+
+    sealed interface DownloadOutcome {
+        data object Success : DownloadOutcome
+        data object Cancelled : DownloadOutcome
+        data class Failed(val reason: String) : DownloadOutcome
+    }
 
     private val _state = MutableStateFlow(LocalLlmUiState())
     val state: StateFlow<LocalLlmUiState> = _state.asStateFlow()
@@ -125,8 +134,8 @@ object LocalLlmManager {
     }
 
     fun startDownload(context: Context, spec: LocalLlmSpec) {
-        if (downloadJob?.isActive == true) return
-        val appCtx = context.applicationContext
+        if (_state.value.downloadingModelId != null) return
+        cancelRequested = false
         _state.update {
             it.copy(
                 downloadingModelId = spec.id,
@@ -134,75 +143,115 @@ object LocalLlmManager {
                 statusMessage = "Downloading ${spec.name}…",
             )
         }
-        downloadJob = downloadScope.launch {
-            val finalFile = modelFile(appCtx, spec)
-            val tmpFile = File(finalFile.parentFile, "${spec.fileName}.part")
-            try {
-                val conn = (URL(spec.downloadUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = true
-                    connectTimeout = 20_000
-                    readTimeout = 60_000
-                    setRequestProperty("User-Agent", "SystemIntelligence/2.13.0")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    throw IllegalStateException("Download failed (HTTP $code)")
-                }
-                val total = conn.contentLengthLong
-                conn.inputStream.use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        var copied = 0L
-                        var read: Int
-                        while (input.read(buf).also { read = it } != -1) {
-                            output.write(buf, 0, read)
-                            copied += read
-                            if (total > 0L) {
-                                _state.update { s ->
-                                    s.copy(downloadProgress = (copied.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                                }
+        ModelDownloadService.start(context, spec.id)
+    }
+
+    fun cancelDownload(context: Context? = null) {
+        cancelDownloadInternal()
+        if (context != null) {
+            ModelDownloadService.cancel(context)
+        }
+    }
+
+    internal fun cancelDownloadInternal() {
+        cancelRequested = true
+        runCatching { activeConnection?.disconnect() }
+        activeConnection = null
+    }
+
+    internal suspend fun downloadModelBlocking(
+        context: Context,
+        spec: LocalLlmSpec,
+        onBytes: (copied: Long, total: Long) -> Unit = { _, _ -> },
+    ): DownloadOutcome {
+        val appCtx = context.applicationContext
+        cancelRequested = false
+        _state.update {
+            it.copy(
+                downloadingModelId = spec.id,
+                downloadProgress = 0f,
+                statusMessage = "Downloading ${spec.name}…",
+            )
+        }
+        val finalFile = modelFile(appCtx, spec)
+        val tmpFile = File(finalFile.parentFile, "${spec.fileName}.part")
+        return try {
+            val conn = (URL(spec.downloadUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 20_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "SystemIntelligence/2.17.0")
+            }
+            activeConnection = conn
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("Download failed (HTTP $code)")
+            }
+            val total = conn.contentLengthLong
+            var lastUiMs = 0L
+            conn.inputStream.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var copied = 0L
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        if (cancelRequested) throw CancellationException("Cancelled")
+                        output.write(buf, 0, read)
+                        copied += read
+                        onBytes(copied, total)
+                        val now = System.currentTimeMillis()
+                        if (total > 0L && (now - lastUiMs >= 150L || copied >= total)) {
+                            lastUiMs = now
+                            _state.update { s ->
+                                s.copy(downloadProgress = (copied.toFloat() / total.toFloat()).coerceIn(0f, 1f))
                             }
                         }
                     }
                 }
-                if (tmpFile.length() < spec.minBytes) {
-                    tmpFile.delete()
-                    throw IllegalStateException("Incomplete model file")
-                }
-                if (finalFile.exists()) finalFile.delete()
-                if (!tmpFile.renameTo(finalFile)) {
-                    throw IllegalStateException("Unable to save model file")
-                }
-                IndexPreferences(appCtx).selectedLocalLlmId = spec.id
-                _state.update {
-                    it.copy(
-                        downloadingModelId = null,
-                        downloadProgress = 1f,
-                        statusMessage = "${spec.name} ready",
-                    )
-                }
-                refreshState(appCtx)
-            } catch (ce: CancellationException) {
+            }
+            if (cancelRequested) throw CancellationException("Cancelled")
+            if (tmpFile.length() < spec.minBytes) {
                 tmpFile.delete()
+                throw IllegalStateException("Incomplete model file")
+            }
+            if (finalFile.exists()) finalFile.delete()
+            if (!tmpFile.renameTo(finalFile)) {
+                throw IllegalStateException("Unable to save model file")
+            }
+            IndexPreferences(appCtx).selectedLocalLlmId = spec.id
+            _state.update {
+                it.copy(
+                    downloadingModelId = null,
+                    downloadProgress = 1f,
+                    statusMessage = "${spec.name} ready",
+                )
+            }
+            refreshState(appCtx)
+            DownloadOutcome.Success
+        } catch (ce: CancellationException) {
+            tmpFile.delete()
+            _state.update { it.copy(downloadingModelId = null, downloadProgress = 0f, statusMessage = "Cancelled") }
+            DownloadOutcome.Cancelled
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            if (cancelRequested) {
                 _state.update { it.copy(downloadingModelId = null, downloadProgress = 0f, statusMessage = "Cancelled") }
-                throw ce
-            } catch (t: Throwable) {
-                tmpFile.delete()
+                DownloadOutcome.Cancelled
+            } else {
+                val reason = t.message ?: "Download failed"
                 _state.update {
                     it.copy(
                         downloadingModelId = null,
                         downloadProgress = 0f,
-                        statusMessage = t.message ?: "Download failed",
+                        statusMessage = reason,
                     )
                 }
+                DownloadOutcome.Failed(reason)
             }
+        } finally {
+            activeConnection = null
         }
-    }
-
-    fun cancelDownload() {
-        downloadJob?.cancel()
-        downloadJob = null
     }
 
     suspend fun deleteModel(context: Context, spec: LocalLlmSpec) {
