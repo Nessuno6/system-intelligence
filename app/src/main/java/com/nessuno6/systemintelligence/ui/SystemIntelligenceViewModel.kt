@@ -20,6 +20,9 @@ import com.nessuno6.systemintelligence.data.IndexStats
 import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
+import com.nessuno6.systemintelligence.data.ProposalStatus
+import com.nessuno6.systemintelligence.data.ProposedAction
+import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FaceIndexer
 import com.nessuno6.systemintelligence.indexer.IndexEstimate
@@ -35,6 +38,7 @@ import com.nessuno6.systemintelligence.npu.ModelSetupEstimator
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NpuInfo
+import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.provider.IndexedFilesProvider
 import com.nessuno6.systemintelligence.updater.GitHubUpdater
 import com.nessuno6.systemintelligence.updater.UpdateInfo
@@ -107,6 +111,9 @@ data class MainUiState(
     val isCheckingUpdate: Boolean = false,
     val downloadProgress: Float? = null,
     val localLlm: LocalLlmUiState = LocalLlmUiState(),
+    val proposals: List<ProposedAction> = emptyList(),
+    val isAnalyzingProposals: Boolean = false,
+    val proposalStatusMessage: String = "",
 )
 
 class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
@@ -154,10 +161,12 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val estimate = IndexEstimator.estimate(ctx, db, prefs, _state.value.npuInfo)
             val charging = NighttimeScheduler.isCharging(ctx)
             val night = NighttimeScheduler.isCurrentlyNightWindow(prefs)
+            val proposals = db.getProposedActions(limit = 100)
 
             _state.update {
                 it.copy(
                     stats = stats,
+                    proposals = proposals,
                     estimate = estimate,
                     recentRuns = runs,
                     clientApps = clients,
@@ -702,6 +711,104 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setLocalLlmUseGpu(useGpu: Boolean) {
         LocalLlmManager.setUseGpu(ctx, useGpu)
+    }
+
+    fun runQwenProposalScan() {
+        if (_state.value.isAnalyzingProposals) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(isAnalyzingProposals = true, proposalStatusMessage = "Analyzing…") }
+            val result = QwenActionAnalyzer.analyzeRecentItems(ctx, maxItems = 12)
+            val msg = result.fold(
+                onSuccess = { count -> if (count > 0) "$count new proposals" else "No new entries found" },
+                onFailure = { err -> err.message ?: "Unable to analyze" },
+            )
+            val updated = db.getProposedActions(limit = 100)
+            _state.update {
+                it.copy(
+                    isAnalyzingProposals = false,
+                    proposals = updated,
+                    proposalStatusMessage = msg,
+                )
+            }
+        }
+    }
+
+    fun approveProposal(action: ProposedAction) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateProposalStatus(action.id, ProposalStatus.APPROVED)
+            val updated = db.getProposedActions(limit = 100)
+            _state.update { it.copy(proposals = updated) }
+        }
+        runCatching {
+            when (action.kind) {
+                ProposedActionKind.CALENDAR -> {
+                    val intent = Intent(Intent.ACTION_INSERT).apply {
+                        data = android.provider.CalendarContract.Events.CONTENT_URI
+                        putExtra(android.provider.CalendarContract.Events.TITLE, action.title)
+                        if (action.notes.isNotBlank()) {
+                            putExtra(android.provider.CalendarContract.Events.DESCRIPTION, action.notes)
+                        }
+                        if (action.location.isNotBlank()) {
+                            putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, action.location)
+                        }
+                        if (action.startEpochMs > 0L) {
+                            putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, action.startEpochMs)
+                            if (action.endEpochMs > action.startEpochMs) {
+                                putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, action.endEpochMs)
+                            }
+                        }
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(intent)
+                }
+                ProposedActionKind.REMINDER -> {
+                    val text = buildString {
+                        append(action.title)
+                        if (action.dateTimeLabel.isNotBlank()) append(" — ").append(action.dateTimeLabel)
+                        if (action.notes.isNotBlank()) append("\n").append(action.notes)
+                    }
+                    val samsungReminder = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        setPackage("com.samsung.android.app.reminder")
+                        putExtra(Intent.EXTRA_SUBJECT, action.title)
+                        putExtra(Intent.EXTRA_TEXT, text)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val openedSamsung = runCatching {
+                        ctx.startActivity(samsungReminder)
+                        true
+                    }.getOrDefault(false)
+                    if (!openedSamsung) {
+                        val fallback = Intent(Intent.ACTION_INSERT).apply {
+                            data = android.provider.CalendarContract.Events.CONTENT_URI
+                            putExtra(android.provider.CalendarContract.Events.TITLE, "Reminder: ${action.title}")
+                            putExtra(android.provider.CalendarContract.Events.DESCRIPTION, text)
+                            if (action.startEpochMs > 0L) {
+                                putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, action.startEpochMs)
+                            }
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        ctx.startActivity(fallback)
+                    }
+                }
+            }
+        }
+    }
+
+    fun rejectProposal(action: ProposedAction) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateProposalStatus(action.id, ProposalStatus.REJECTED)
+            val updated = db.getProposedActions(limit = 100)
+            _state.update { it.copy(proposals = updated) }
+        }
+    }
+
+    fun deleteProposal(action: ProposedAction) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteProposedAction(action.id)
+            val updated = db.getProposedActions(limit = 100)
+            _state.update { it.copy(proposals = updated) }
+        }
     }
 
     override fun onCleared() {

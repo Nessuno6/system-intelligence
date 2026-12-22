@@ -102,6 +102,9 @@ import com.nessuno6.systemintelligence.R
 import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
+import com.nessuno6.systemintelligence.data.ProposalStatus
+import com.nessuno6.systemintelligence.data.ProposedAction
+import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.oneui.OneUi
@@ -153,6 +156,11 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
             label = "Search",
             icon = rememberVectorPainter(Icons.Rounded.Search), // ONEUI-FALLBACK
             iconMotion = OneUiNavIconMotion.Tilt,
+        ),
+        OneUiNavItem(
+            label = "Actions",
+            icon = rememberVectorPainter(Icons.Rounded.CalendarMonth), // ONEUI-FALLBACK
+            iconMotion = OneUiNavIconMotion.Pop,
         ),
         OneUiNavItem(
             label = "Privacy",
@@ -208,7 +216,7 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                     selectedIndex = selectedTab,
                     onSelect = { selectedTab = it },
                     hazeState = hazeState,
-                    itemWidth = 66.dp,
+                    itemWidth = 58.dp,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
@@ -307,7 +315,8 @@ private fun TabContent(
         0 -> HomeTab(state, viewModel, hazeState, spacerBar)
         1 -> PeopleTab(state, viewModel, hazeState, spacerBar)
         2 -> SearchTab(state, viewModel, hazeState, hasFloatingBottomBar)
-        3 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
+        3 -> ProposalsTab(state, viewModel, hazeState, spacerBar)
+        4 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
         else -> SettingsTab(state, viewModel, hazeState, spacerBar, onOpenDeveloperOptions)
     }
 }
@@ -1011,6 +1020,189 @@ private fun SearchTab(
                 Spacer(Modifier.height(OneUiDimens.BottomNavHeight + OneUiDimens.BottomNavOffset))
             } else {
                 Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProposalsTab(
+    state: MainUiState,
+    viewModel: SystemIntelligenceViewModel,
+    hazeState: HazeState,
+    bottomBar: (@Composable (Modifier) -> Unit)?,
+) {
+    val c = OneUi.colors
+    var filter by rememberSaveable { mutableStateOf(ProposalStatus.PENDING) }
+    val pendingCount = state.proposals.count { it.status == ProposalStatus.PENDING }
+    val filtered = remember(state.proposals, filter) {
+        state.proposals.filter { it.status == filter }
+    }
+
+    OneUiHeroScaffold(
+        title = "Actions",
+        subtitle = if (pendingCount > 0) "$pendingCount pending" else null,
+        actions = listOf(
+            OneUiAction(
+                icon = rememberVectorPainter(Icons.Rounded.Refresh), // ONEUI-FALLBACK
+                label = "Analyze",
+                onClick = { viewModel.runQwenProposalScan() },
+            ),
+        ),
+        upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
+        hazeState = hazeState,
+        bottomBar = bottomBar,
+    ) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProposalStatus.entries.forEach { st ->
+                    val count = state.proposals.count { it.status == st }
+                    OneUiChip(
+                        text = "${st.label} ($count)",
+                        selected = filter == st,
+                        onClick = { filter = st },
+                    )
+                }
+            }
+        }
+
+        if (state.isAnalyzingProposals) {
+            item {
+                OneUiCardGroup {
+                    OneUiProgressBarSection(
+                        progress = null,
+                        leftLabel = "Qwen 4B analyzing…",
+                        rightLabel = "",
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        } else if (state.proposalStatusMessage.isNotBlank()) {
+            item {
+                Text(
+                    text = state.proposalStatusMessage,
+                    style = OneUi.type.caption,
+                    color = c.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 14.dp, bottom = 8.dp),
+                )
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            item {
+                OneUiCardGroup {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = when (filter) {
+                                ProposalStatus.PENDING -> "No pending suggestions"
+                                ProposalStatus.APPROVED -> "No approved entries"
+                                ProposalStatus.REJECTED -> "No dismissed entries"
+                            },
+                            style = OneUi.type.sectionHeader,
+                            color = c.onSurface,
+                        )
+                        if (filter == ProposalStatus.PENDING) {
+                            Spacer(Modifier.height(14.dp))
+                            OneUiCapsuleButton(
+                                text = if (state.isAnalyzingProposals) "Analyzing…" else "Scan with Qwen 4B",
+                                enabled = !state.isAnalyzingProposals,
+                                onClick = { viewModel.runQwenProposalScan() },
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            items(filtered, key = { it.id }) { proposal ->
+                ProposalCard(
+                    proposal = proposal,
+                    onApprove = { viewModel.approveProposal(proposal) },
+                    onDismiss = { viewModel.rejectProposal(proposal) },
+                    onDelete = { viewModel.deleteProposal(proposal) },
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProposalCard(
+    proposal: ProposedAction,
+    onApprove: () -> Unit,
+    onDismiss: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val c = OneUi.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(OneUiShapes.Card)
+            .background(c.surface)
+            .padding(16.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = proposal.kind.label,
+                style = OneUi.type.sectionLabel,
+                color = c.accent,
+                modifier = Modifier.weight(1f),
+            )
+            if (proposal.dateTimeLabel.isNotBlank()) {
+                Text(
+                    text = proposal.dateTimeLabel,
+                    style = OneUi.type.caption,
+                    color = c.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(proposal.title, style = OneUi.type.sectionHeader, color = c.onSurface)
+        if (proposal.location.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(proposal.location, style = OneUi.type.listSecondary, color = c.onSurfaceVariant)
+        }
+        if (proposal.notes.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(proposal.notes, style = OneUi.type.body, color = c.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
+        if (proposal.sourceTitle.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(proposal.sourceTitle, style = OneUi.type.caption, color = c.onSurfaceTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (proposal.status == ProposalStatus.PENDING) {
+                OneUiTextButton("Dismiss", onClick = onDismiss)
+                OneUiCapsuleButton(
+                    text = if (proposal.kind == ProposedActionKind.CALENDAR) "Add to Calendar" else "Add Reminder",
+                    onClick = onApprove,
+                )
+            } else {
+                OneUiTextButton("Remove", onClick = onDelete)
+                if (proposal.status == ProposalStatus.REJECTED) {
+                    OneUiCapsuleButton("Approve", onClick = onApprove)
+                }
             }
         }
     }

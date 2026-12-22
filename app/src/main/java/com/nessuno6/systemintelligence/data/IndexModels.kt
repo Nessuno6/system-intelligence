@@ -80,6 +80,45 @@ data class ClientAppRecord(
     val lastQueryMs: Long,
 )
 
+enum class ProposedActionKind(val key: String, val label: String) {
+    CALENDAR("CALENDAR", "Calendar"),
+    REMINDER("REMINDER", "Reminder"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): ProposedActionKind =
+            entries.firstOrNull { it.key.equals(raw, ignoreCase = true) } ?: REMINDER
+    }
+}
+
+enum class ProposalStatus(val key: String, val label: String) {
+    PENDING("PENDING", "Pending"),
+    APPROVED("APPROVED", "Approved"),
+    REJECTED("REJECTED", "Dismissed"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): ProposalStatus =
+            entries.firstOrNull { it.key.equals(raw, ignoreCase = true) } ?: PENDING
+    }
+}
+
+data class ProposedAction(
+    val id: Long = 0L,
+    val kind: ProposedActionKind,
+    val title: String,
+    val notes: String = "",
+    val dateTimeLabel: String = "",
+    val startEpochMs: Long = 0L,
+    val endEpochMs: Long = 0L,
+    val location: String = "",
+    val sourceItemId: String = "",
+    val sourceTitle: String = "",
+    val modelName: String = "",
+    val status: ProposalStatus = ProposalStatus.PENDING,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
 data class IndexRunRecord(
     val id: Long,
     val startedAtMs: Long,
@@ -202,7 +241,7 @@ class IndexPreferences(context: Context) {
         set(value) = prefs.edit().putBoolean("avatars_uprighted_v3", value).apply()
 
     var selectedLocalLlmId: String
-        get() = prefs.getString("selected_local_llm_id", "gemma-4-e2b").orEmpty().ifBlank { "gemma-4-e2b" }
+        get() = prefs.getString("selected_local_llm_id", "qwen-3.5-4b-int4").orEmpty().ifBlank { "qwen-3.5-4b-int4" }
         set(value) = prefs.edit().putString("selected_local_llm_id", value).apply()
 
     var localLlmUseGpu: Boolean

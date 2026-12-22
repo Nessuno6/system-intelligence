@@ -41,7 +41,7 @@ data class LocalLlmSpec(
 }
 
 data class LocalLlmUiState(
-    val selectedModelId: String = "gemma-4-e2b",
+    val selectedModelId: String = "qwen-3.5-4b-int4",
     val useGpu: Boolean = true,
     val downloadedIds: Set<String> = emptySet(),
     val downloadingModelId: String? = null,
@@ -60,20 +60,36 @@ object LocalLlmManager {
 
     val CATALOG: List<LocalLlmSpec> = listOf(
         LocalLlmSpec(
+            id = "qwen-3.5-4b-int4",
+            name = "Qwen 3.5 4B",
+            fileName = "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
+            repo = "litert-community/Qwen3.5-4B",
+            approxSizeLabel = "2.7 GB",
+            minBytes = 2_000_000_000L,
+        ),
+        LocalLlmSpec(
+            id = "qwen-3.5-4b-int8",
+            name = "Qwen 3.5 4B HQ",
+            fileName = "Qwen3.5-4B_int8_gpu_composite_v0200.litertlm",
+            repo = "litert-community/Qwen3.5-4B",
+            approxSizeLabel = "4.4 GB",
+            minBytes = 3_500_000_000L,
+        ),
+        LocalLlmSpec(
+            id = "qwen-3-4b-int4",
+            name = "Qwen 3 4B",
+            fileName = "qwen3_4b_mixed_int4.litertlm",
+            repo = "litert-community/Qwen3-4B",
+            approxSizeLabel = "2.3 GB",
+            minBytes = 1_800_000_000L,
+        ),
+        LocalLlmSpec(
             id = "gemma-4-e2b",
             name = "Gemma 4 E2B",
             fileName = "gemma-4-E2B-it.litertlm",
             repo = "litert-community/gemma-4-E2B-it-litert-lm",
             approxSizeLabel = "2.6 GB",
             minBytes = 1_500_000_000L,
-        ),
-        LocalLlmSpec(
-            id = "qwen-3-0.6b",
-            name = "Qwen 3 0.6B",
-            fileName = "Qwen3-0.6B.litertlm",
-            repo = "litert-community/Qwen3-0.6B",
-            approxSizeLabel = "0.6 GB",
-            minBytes = 350_000_000L,
         ),
     )
 

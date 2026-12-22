@@ -116,6 +116,27 @@ class IndexDatabase private constructor(context: Context) :
             )
             """.trimIndent(),
         )
+
+        db.execSQL(
+            """
+            CREATE TABLE proposed_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                date_time_label TEXT NOT NULL DEFAULT '',
+                start_epoch_ms INTEGER NOT NULL DEFAULT 0,
+                end_epoch_ms INTEGER NOT NULL DEFAULT 0,
+                location TEXT NOT NULL DEFAULT '',
+                source_item_id TEXT NOT NULL DEFAULT '',
+                source_title TEXT NOT NULL DEFAULT '',
+                model_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                created_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX idx_proposals_status ON proposed_actions(status, created_at_ms DESC)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -192,6 +213,28 @@ class IndexDatabase private constructor(context: Context) :
         }
         if (oldVersion < 10) {
             runCatching { db.execSQL("ALTER TABLE photo_faces ADD COLUMN frame_time_us INTEGER NOT NULL DEFAULT 0") }
+        }
+        if (oldVersion < 11) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS proposed_actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    date_time_label TEXT NOT NULL DEFAULT '',
+                    start_epoch_ms INTEGER NOT NULL DEFAULT 0,
+                    end_epoch_ms INTEGER NOT NULL DEFAULT 0,
+                    location TEXT NOT NULL DEFAULT '',
+                    source_item_id TEXT NOT NULL DEFAULT '',
+                    source_title TEXT NOT NULL DEFAULT '',
+                    model_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    created_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposed_actions(status, created_at_ms DESC)")
         }
     }
 
@@ -1463,9 +1506,86 @@ class IndexDatabase private constructor(context: Context) :
         )
     }
 
+    @Synchronized
+    fun insertProposedAction(action: ProposedAction): Long {
+        val cv = ContentValues().apply {
+            put("kind", action.kind.key)
+            put("title", action.title)
+            put("notes", action.notes)
+            put("date_time_label", action.dateTimeLabel)
+            put("start_epoch_ms", action.startEpochMs)
+            put("end_epoch_ms", action.endEpochMs)
+            put("location", action.location)
+            put("source_item_id", action.sourceItemId)
+            put("source_title", action.sourceTitle)
+            put("model_name", action.modelName)
+            put("status", action.status.key)
+            put("created_at_ms", action.createdAtMs)
+        }
+        return writableDatabase.insert("proposed_actions", null, cv)
+    }
+
+    @Synchronized
+    fun getProposedActions(statusFilter: ProposalStatus? = null, limit: Int = 100): List<ProposedAction> {
+        val list = mutableListOf<ProposedAction>()
+        val sql = if (statusFilter != null) {
+            "SELECT * FROM proposed_actions WHERE status = ? ORDER BY created_at_ms DESC LIMIT ?"
+        } else {
+            "SELECT * FROM proposed_actions ORDER BY created_at_ms DESC LIMIT ?"
+        }
+        val args = if (statusFilter != null) {
+            arrayOf(statusFilter.key, limit.toString())
+        } else {
+            arrayOf(limit.toString())
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ProposedAction(
+                        id = c.getLong(c.getColumnIndexOrThrow("id")),
+                        kind = ProposedActionKind.fromKey(c.getString(c.getColumnIndexOrThrow("kind"))),
+                        title = c.getString(c.getColumnIndexOrThrow("title")),
+                        notes = c.getString(c.getColumnIndexOrThrow("notes")),
+                        dateTimeLabel = c.getString(c.getColumnIndexOrThrow("date_time_label")),
+                        startEpochMs = c.getLong(c.getColumnIndexOrThrow("start_epoch_ms")),
+                        endEpochMs = c.getLong(c.getColumnIndexOrThrow("end_epoch_ms")),
+                        location = c.getString(c.getColumnIndexOrThrow("location")),
+                        sourceItemId = c.getString(c.getColumnIndexOrThrow("source_item_id")),
+                        sourceTitle = c.getString(c.getColumnIndexOrThrow("source_title")),
+                        modelName = c.getString(c.getColumnIndexOrThrow("model_name")),
+                        status = ProposalStatus.fromKey(c.getString(c.getColumnIndexOrThrow("status"))),
+                        createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms")),
+                    ),
+                )
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun hasProposalForSourceAndTitle(sourceItemId: String, title: String): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM proposed_actions WHERE (source_item_id = ? AND source_item_id != '') OR LOWER(title) = LOWER(?) LIMIT 1",
+            arrayOf(sourceItemId, title.trim()),
+        ).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    @Synchronized
+    fun updateProposalStatus(id: Long, status: ProposalStatus) {
+        val cv = ContentValues().apply { put("status", status.key) }
+        writableDatabase.update("proposed_actions", cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun deleteProposedAction(id: Long) {
+        writableDatabase.delete("proposed_actions", "id = ?", arrayOf(id.toString()))
+    }
+
     companion object {
         private const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 10
+        private const val DB_VERSION = 11
 
         @Volatile
         private var instance: IndexDatabase? = null

@@ -50,6 +50,16 @@ class NighttimeIndexWorker(
             },
         )
 
+        // During nighttime charging, run downloaded Qwen 4B model to propose Calendar & Reminder entries
+        if (!isManual &&
+            NighttimeScheduler.isCharging(applicationContext) &&
+            com.nessuno6.systemintelligence.npu.LocalLlmManager.activeDownloadedSpec(applicationContext) != null
+        ) {
+            runCatching {
+                com.nessuno6.systemintelligence.npu.QwenActionAnalyzer.analyzeRecentItems(applicationContext, maxItems = 12)
+            }
+        }
+
         if (!isManual) {
             NighttimeScheduler.scheduleNighttimeIndexing(applicationContext)
         }

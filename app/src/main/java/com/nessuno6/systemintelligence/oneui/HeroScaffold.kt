@@ -72,7 +72,7 @@ fun OneUiHeroScaffold(
         }
         val showGoTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 6 } }
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val bottomClear = if (bottomBar != null) OneUiDimens.BottomNavHeight + OneUiDimens.BottomNavOffset + 16.dp else 24.dp
+        val bottomClear = if (bottomBar != null) OneUiDimens.BottomNavHeight + OneUiDimens.BottomNavOffset + 64.dp else 40.dp
 
         LazyColumn(
             state = listState,

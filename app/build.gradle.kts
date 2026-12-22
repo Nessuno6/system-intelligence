@@ -12,8 +12,8 @@ android {
         applicationId = "com.nessuno6.systemintelligence"
         minSdk = 26
         targetSdk = 37
-        versionCode = 29
-        versionName = "2.13.0"
+        versionCode = 30
+        versionName = "2.14.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Nessuno6\"")
         buildConfigField("String", "GITHUB_REPO", "\"system-intelligence\"")
@@ -83,8 +83,10 @@ dependencies {
     implementation(libs.mlkit.text.recognition)
     implementation(libs.mlkit.face.detection)
     implementation(libs.onnxruntime.android)
-    implementation(libs.litert)
-    implementation(libs.litert.gpu)
+    // litertlm-android:0.21.0 transitively supplies litert-ynnpack:2.5.0 (drop-in LiteRT + YNNPACK)
+    implementation(libs.litert.gpu) {
+        exclude(group = "com.google.ai.edge.litert", module = "litert")
+    }
     implementation(libs.litertlm.android)
 
     debugImplementation(libs.androidx.compose.ui.tooling)

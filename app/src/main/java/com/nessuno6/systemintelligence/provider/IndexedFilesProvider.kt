@@ -15,6 +15,7 @@ import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -114,6 +115,19 @@ class IndexedFilesProvider : ContentProvider() {
                     putString("reply", result.getOrDefault(""))
                     putString("error", result.exceptionOrNull()?.message.orEmpty())
                     putString("model_name", active?.name.orEmpty())
+                }
+            }
+            METHOD_PROPOSE_ACTIONS -> {
+                val text = arg ?: extras?.getString("text").orEmpty()
+                val sourceId = extras?.getString("source_id").orEmpty()
+                val sourceTitle = extras?.getString("source_title").orEmpty()
+                val result = runBlocking {
+                    QwenActionAnalyzer.analyzeTextAndSave(ctx, text, sourceId, sourceTitle)
+                }
+                Bundle().apply {
+                    putBoolean("ok", result.isSuccess)
+                    putInt("created", result.getOrDefault(0))
+                    putString("error", result.exceptionOrNull()?.message.orEmpty())
                 }
             }
             else -> null
@@ -309,6 +323,7 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_IMPORT_PEOPLE_SYNC = "import_people_sync"
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
+        const val METHOD_PROPOSE_ACTIONS = "propose_actions"
         const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
 
