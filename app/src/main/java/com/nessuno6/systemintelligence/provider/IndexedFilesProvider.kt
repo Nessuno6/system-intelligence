@@ -13,6 +13,7 @@ import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
+import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
@@ -95,26 +96,41 @@ class IndexedFilesProvider : ContentProvider() {
                 }
             }
             METHOD_LOCAL_LLM_STATUS -> {
+                val aiCoreReady = runBlocking { AiCorePromptEngine.inspectStatus().isReady }
                 val active = LocalLlmManager.activeDownloadedSpec(ctx)
                 Bundle().apply {
-                    putBoolean("ready", active != null)
-                    putString("model_id", active?.id.orEmpty())
-                    putString("model_name", active?.name.orEmpty())
-                    putString("backend", if (prefs.localLlmUseGpu) "GPU" else "CPU")
+                    putBoolean("ready", aiCoreReady || active != null)
+                    putString("model_id", if (aiCoreReady) "aicore-gemini-nano" else active?.id.orEmpty())
+                    putString(
+                        "model_name",
+                        when {
+                            aiCoreReady && active != null -> "Gemini Nano · ${active.name}"
+                            aiCoreReady -> "Gemini Nano (AICore)"
+                            active != null -> active.name
+                            else -> ""
+                        },
+                    )
+                    putString("backend", if (aiCoreReady) "AICore NPU" else if (prefs.localLlmUseGpu) "GPU" else "CPU")
                 }
             }
             METHOD_RUN_LOCAL_LLM -> {
                 val prompt = arg ?: extras?.getString("prompt").orEmpty()
                 val system = extras?.getString("system").orEmpty()
-                val active = LocalLlmManager.activeDownloadedSpec(ctx)
-                val result = runBlocking {
-                    LocalLlmManager.runPrompt(ctx, system, prompt)
+                val preferOvernight = extras?.getBoolean("prefer_overnight", false) ?: false
+                val mode = if (preferOvernight) {
+                    QwenActionAnalyzer.ExecutionMode.OVERNIGHT
+                } else {
+                    QwenActionAnalyzer.ExecutionMode.ON_DEMAND
                 }
+                val result = runBlocking {
+                    QwenActionAnalyzer.runInference(ctx, system, prompt, mode)
+                }
+                val pair = result.getOrNull()
                 Bundle().apply {
                     putBoolean("ok", result.isSuccess)
-                    putString("reply", result.getOrDefault(""))
+                    putString("reply", pair?.first.orEmpty())
                     putString("error", result.exceptionOrNull()?.message.orEmpty())
-                    putString("model_name", active?.name.orEmpty())
+                    putString("model_name", pair?.second.orEmpty())
                 }
             }
             METHOD_PROPOSE_ACTIONS -> {
@@ -122,7 +138,13 @@ class IndexedFilesProvider : ContentProvider() {
                 val sourceId = extras?.getString("source_id").orEmpty()
                 val sourceTitle = extras?.getString("source_title").orEmpty()
                 val result = runBlocking {
-                    QwenActionAnalyzer.analyzeTextAndSave(ctx, text, sourceId, sourceTitle)
+                    QwenActionAnalyzer.analyzeTextAndSave(
+                        context = ctx,
+                        text = text,
+                        sourceItemId = sourceId,
+                        sourceTitle = sourceTitle,
+                        mode = QwenActionAnalyzer.ExecutionMode.ON_DEMAND,
+                    )
                 }
                 Bundle().apply {
                     putBoolean("ok", result.isSuccess)

@@ -41,7 +41,7 @@ data class LocalLlmSpec(
 }
 
 data class LocalLlmUiState(
-    val selectedModelId: String = "qwen-3.5-4b-int4",
+    val selectedModelId: String = "qwen-3.5-9b-int4",
     val useGpu: Boolean = true,
     val downloadedIds: Set<String> = emptySet(),
     val downloadingModelId: String? = null,
@@ -58,40 +58,16 @@ data class LocalLlmUiState(
  */
 object LocalLlmManager {
 
-    val CATALOG: List<LocalLlmSpec> = listOf(
-        LocalLlmSpec(
-            id = "qwen-3.5-4b-int4",
-            name = "Qwen 3.5 4B",
-            fileName = "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
-            repo = "litert-community/Qwen3.5-4B",
-            approxSizeLabel = "2.7 GB",
-            minBytes = 2_000_000_000L,
-        ),
-        LocalLlmSpec(
-            id = "qwen-3.5-9b-int4",
-            name = "Qwen 3.5 9B",
-            fileName = "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
-            repo = "litert-community/Qwen3.5-9B",
-            approxSizeLabel = "5.6 GB",
-            minBytes = 4_800_000_000L,
-        ),
-        LocalLlmSpec(
-            id = "qwen-4-35b-a3b-q2",
-            name = "Qwen 4 35B-A3B",
-            fileName = "qwen4-35b-a3b-q2.litertlm",
-            repo = "litert-community/Qwen4-35B-A3B",
-            approxSizeLabel = "20.5 GB",
-            minBytes = 18_000_000_000L,
-        ),
-        LocalLlmSpec(
-            id = "gemma-4-e2b",
-            name = "Gemma 4 E2B",
-            fileName = "gemma-4-E2B-it.litertlm",
-            repo = "litert-community/gemma-4-E2B-it-litert-lm",
-            approxSizeLabel = "2.6 GB",
-            minBytes = 1_500_000_000L,
-        ),
+    val OVERNIGHT_MODEL = LocalLlmSpec(
+        id = "qwen-3.5-9b-int4",
+        name = "Qwen 3.5 9B",
+        fileName = "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
+        repo = "litert-community/Qwen3.5-9B",
+        approxSizeLabel = "5.6 GB",
+        minBytes = 4_800_000_000L,
     )
+
+    val CATALOG: List<LocalLlmSpec> = listOf(OVERNIGHT_MODEL)
 
     private val engineExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "si-litert-lm").apply { isDaemon = true }

@@ -27,10 +27,18 @@ private data class RawProposal(
 )
 
 /**
- * Runs the active on-device Qwen 4B (LiteRT-LM) model over indexed items or external text
- * to propose Calendar entries and Reminders for user approval in the Proposals tab.
+ * Extracts actionable Calendar events and Reminders from indexed device items.
+ * - [ExecutionMode.ON_DEMAND]: uses AICore (Gemini Nano) first for fast NPU execution with zero
+ *   extra RAM overhead, falling back to Qwen 3.5 9B if AICore is unavailable.
+ * - [ExecutionMode.OVERNIGHT]: uses Qwen 3.5 9B (LiteRT-LM) while charging overnight and unloads
+ *   it right after the batch finishes, falling back to AICore if Qwen 3.5 9B is not downloaded.
  */
 object QwenActionAnalyzer {
+
+    enum class ExecutionMode {
+        ON_DEMAND,
+        OVERNIGHT,
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -38,11 +46,12 @@ object QwenActionAnalyzer {
         coerceInputValues = true
     }
 
-    suspend fun analyzeRecentItems(context: Context, maxItems: Int = 12): Result<Int> {
-        val activeSpec = LocalLlmManager.activeDownloadedSpec(context)
-            ?: return Result.failure(IllegalStateException("Download Qwen 3.5 4B in Settings first"))
+    suspend fun analyzeRecentItems(
+        context: Context,
+        maxItems: Int = 12,
+        mode: ExecutionMode = ExecutionMode.ON_DEMAND,
+    ): Result<Int> {
         val db = IndexDatabase.getInstance(context)
-
         val candidates = (
             db.queryRecent(IndexedType.NOTIFICATION, 15) +
                 db.queryRecent(IndexedType.PHOTO, 15) +
@@ -58,24 +67,39 @@ object QwenActionAnalyzer {
             .joinToString("\n") { "- ${it.title} (${it.subtitle})" }
 
         var created = 0
-        for (item in candidates) {
-            val content = buildString {
-                appendLine("Source: ${item.type.label} - ${item.title}")
-                if (item.subtitle.isNotBlank()) appendLine("Info: ${item.subtitle}")
-                if (item.shortDescription.isNotBlank()) appendLine("Summary: ${item.shortDescription}")
-                if (item.bodyText.isNotBlank()) appendLine("Text: ${item.bodyText.take(1200)}")
+        var lastError: Throwable? = null
+        try {
+            for (item in candidates) {
+                val content = buildString {
+                    appendLine("Source: ${item.type.label} - ${item.title}")
+                    if (item.subtitle.isNotBlank()) appendLine("Info: ${item.subtitle}")
+                    if (item.shortDescription.isNotBlank()) appendLine("Summary: ${item.shortDescription}")
+                    if (item.bodyText.isNotBlank()) appendLine("Text: ${item.bodyText.take(1200)}")
+                }
+                val res = analyzeTextAndSave(
+                    context = context,
+                    text = content,
+                    sourceItemId = item.id,
+                    sourceTitle = item.title,
+                    existingCalendarContext = existingCalendar,
+                    mode = mode,
+                )
+                res.onSuccess { created += it }
+                    .onFailure { lastError = it }
+                if (res.isFailure && created == 0 && lastError?.message?.contains("unavailable", ignoreCase = true) == true) {
+                    return Result.failure(lastError!!)
+                }
             }
-            val count = analyzeTextAndSave(
-                context = context,
-                text = content,
-                sourceItemId = item.id,
-                sourceTitle = item.title,
-                existingCalendarContext = existingCalendar,
-                modelName = activeSpec.name,
-            ).getOrDefault(0)
-            created += count
+        } finally {
+            if (mode == ExecutionMode.OVERNIGHT) {
+                LocalLlmManager.unload()
+            }
         }
-        return Result.success(created)
+        return if (created == 0 && lastError != null) {
+            Result.failure(lastError!!)
+        } else {
+            Result.success(created)
+        }
     }
 
     suspend fun analyzeTextAndSave(
@@ -84,34 +108,34 @@ object QwenActionAnalyzer {
         sourceItemId: String = "",
         sourceTitle: String = "",
         existingCalendarContext: String = "",
-        modelName: String? = null,
+        mode: ExecutionMode = ExecutionMode.ON_DEMAND,
     ): Result<Int> {
-        val spec = LocalLlmManager.activeDownloadedSpec(context)
-            ?: return Result.failure(IllegalStateException("Download Qwen 3.5 4B in Settings first"))
-        val resolvedModel = modelName ?: spec.name
         val today = SimpleDateFormat("yyyy-MM-dd (EEEE)", Locale.US).format(Date())
 
         val systemInstruction = """
-            You extract actionable Calendar events and Reminders from personal device notes, screenshots, and notifications.
-            Reply ONLY with valid JSON in this exact format:
-            {"proposals":[{"kind":"CALENDAR","title":"...","notes":"...","dateTime":"YYYY-MM-DD HH:mm","location":"..."}]}
-            Use kind "CALENDAR" for dated appointments, meetings, flights, or events, and "REMINDER" for tasks, deadlines, bills, or follow-ups.
-            If there are no real actionable dates or reminders, reply with {"proposals":[]}.
+            Extract actionable Calendar events and Reminders. Return ONLY valid JSON.
+            Schema: {"proposals":[{"kind":"CALENDAR"|"REMINDER","title":"...","notes":"...","dateTime":"YYYY-MM-DD HH:mm","location":"..."}]}
+            Example input: "Dentist tomorrow 14:30 at Via Roma 5. Remember to buy milk."
+            Example output: {"proposals":[{"kind":"CALENDAR","title":"Dentist","notes":"","dateTime":"2026-12-23 14:30","location":"Via Roma 5"},{"kind":"REMINDER","title":"Buy milk","notes":"","dateTime":"","location":""}]}
+            Skip events already in <calendar>. If nothing is actionable, return {"proposals":[]}.
         """.trimIndent()
 
         val prompt = buildString {
-            appendLine("Today is $today.")
+            appendLine("Today: $today")
             if (existingCalendarContext.isNotBlank()) {
-                appendLine("Existing calendar events (skip duplicates):")
-                appendLine(existingCalendarContext.take(800))
+                appendLine("<calendar>")
+                appendLine(existingCalendarContext.take(600))
+                appendLine("</calendar>")
             }
-            appendLine("Content to analyze:")
-            appendLine(text.take(2000))
+            appendLine("<content>")
+            appendLine(text.take(1800))
+            appendLine("</content>")
         }
 
-        val reply = LocalLlmManager.runPrompt(context, systemInstruction, prompt).getOrElse {
+        val (reply, resolvedModel) = runInference(context, systemInstruction, prompt, mode).getOrElse {
             return Result.failure(it)
         }
+
         val parsed = parseProposals(reply)
         val db = IndexDatabase.getInstance(context)
         var inserted = 0
@@ -139,6 +163,47 @@ object QwenActionAnalyzer {
             inserted++
         }
         return Result.success(inserted)
+    }
+
+    suspend fun runInference(
+        context: Context,
+        systemInstruction: String,
+        prompt: String,
+        mode: ExecutionMode,
+    ): Result<Pair<String, String>> {
+        val overnightSpec = LocalLlmManager.activeDownloadedSpec(context)
+        return when (mode) {
+            ExecutionMode.ON_DEMAND -> {
+                val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
+                if (aiCore.isSuccess) {
+                    Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
+                } else if (overnightSpec != null) {
+                    LocalLlmManager.runPrompt(context, systemInstruction, prompt)
+                        .map { it to overnightSpec.name }
+                } else {
+                    Result.failure(
+                        aiCore.exceptionOrNull()
+                            ?: IllegalStateException("AICore unavailable and overnight model not downloaded"),
+                    )
+                }
+            }
+            ExecutionMode.OVERNIGHT -> {
+                if (overnightSpec != null) {
+                    val qwen = LocalLlmManager.runPrompt(context, systemInstruction, prompt)
+                    if (qwen.isSuccess) {
+                        return Result.success(qwen.getOrThrow() to overnightSpec.name)
+                    }
+                }
+                val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
+                if (aiCore.isSuccess) {
+                    Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
+                } else {
+                    Result.failure(
+                        IllegalStateException("Download Qwen 3.5 9B or enable AICore in Settings"),
+                    )
+                }
+            }
+        }
     }
 
     private fun parseProposals(rawReply: String): List<RawProposal> {

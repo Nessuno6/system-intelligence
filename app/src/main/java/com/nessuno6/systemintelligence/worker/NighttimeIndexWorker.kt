@@ -50,13 +50,14 @@ class NighttimeIndexWorker(
             },
         )
 
-        // During nighttime charging, run downloaded Qwen 4B model to propose Calendar & Reminder entries
-        if (!isManual &&
-            NighttimeScheduler.isCharging(applicationContext) &&
-            com.nessuno6.systemintelligence.npu.LocalLlmManager.activeDownloadedSpec(applicationContext) != null
-        ) {
+        // During nighttime charging, run the smartest overnight model (Qwen 3.5 9B, or AICore fallback)
+        if (!isManual && NighttimeScheduler.isCharging(applicationContext)) {
             runCatching {
-                com.nessuno6.systemintelligence.npu.QwenActionAnalyzer.analyzeRecentItems(applicationContext, maxItems = 12)
+                com.nessuno6.systemintelligence.npu.QwenActionAnalyzer.analyzeRecentItems(
+                    context = applicationContext,
+                    maxItems = 16,
+                    mode = com.nessuno6.systemintelligence.npu.QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                )
             }
         }
 

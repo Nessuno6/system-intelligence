@@ -1,0 +1,141 @@
+package com.nessuno6.systemintelligence.npu
+
+import com.google.mlkit.genai.common.DownloadStatus
+import com.google.mlkit.genai.common.FeatureStatus
+import com.google.mlkit.genai.prompt.Generation
+import com.google.mlkit.genai.prompt.GenerativeModel
+import com.google.mlkit.genai.prompt.TextPart
+import com.google.mlkit.genai.prompt.generateContentRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+data class AiCorePromptState(
+    val featureStatus: Int = FeatureStatus.UNAVAILABLE,
+    val label: String = "Checking…",
+    val isReady: Boolean = false,
+    val isDownloadable: Boolean = false,
+    val isDownloading: Boolean = false,
+)
+
+/**
+ * On-demand on-device Gemini Nano engine backed by Android AICore (ML Kit GenAI Prompt API).
+ * Runs in AICore's system NPU service with zero app-process weight overhead.
+ */
+object AiCorePromptEngine {
+
+    private val mutex = Mutex()
+    private var client: GenerativeModel? = null
+
+    private fun getOrCreateClient(): GenerativeModel {
+        return client ?: Generation.getClient().also { client = it }
+    }
+
+    suspend fun inspectStatus(): AiCorePromptState = mutex.withLock {
+        runCatching {
+            val status = getOrCreateClient().checkStatus()
+            when (status) {
+                FeatureStatus.AVAILABLE -> AiCorePromptState(
+                    featureStatus = status,
+                    label = "Ready",
+                    isReady = true,
+                )
+                FeatureStatus.DOWNLOADABLE -> AiCorePromptState(
+                    featureStatus = status,
+                    label = "Available to download",
+                    isDownloadable = true,
+                )
+                FeatureStatus.DOWNLOADING -> AiCorePromptState(
+                    featureStatus = status,
+                    label = "Downloading…",
+                    isDownloading = true,
+                )
+                else -> AiCorePromptState(
+                    featureStatus = FeatureStatus.UNAVAILABLE,
+                    label = "Unavailable",
+                )
+            }
+        }.getOrElse {
+            AiCorePromptState(
+                featureStatus = FeatureStatus.UNAVAILABLE,
+                label = "Unavailable",
+            )
+        }
+    }
+
+    suspend fun downloadIfNeeded(onBytesProgress: (Long) -> Unit = {}): Result<Unit> = mutex.withLock {
+        try {
+            val model = getOrCreateClient()
+            when (model.checkStatus()) {
+                FeatureStatus.AVAILABLE -> return Result.success(Unit)
+                FeatureStatus.UNAVAILABLE -> return Result.failure(IllegalStateException("AICore unavailable on this device"))
+                else -> Unit
+            }
+            var failed: Throwable? = null
+            model.download().collect { status ->
+                when (status) {
+                    is DownloadStatus.DownloadProgress -> onBytesProgress(status.totalBytesDownloaded)
+                    is DownloadStatus.DownloadFailed -> failed = status.e
+                    else -> Unit
+                }
+            }
+            failed?.let { Result.failure(it) } ?: Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    suspend fun generate(
+        systemInstruction: String,
+        prompt: String,
+        maxOutputTokens: Int = 512,
+    ): Result<String> = mutex.withLock {
+        try {
+            val model = getOrCreateClient()
+            val status = model.checkStatus()
+            if (status != FeatureStatus.AVAILABLE) {
+                val msg = when (status) {
+                    FeatureStatus.DOWNLOADABLE -> "AICore model not downloaded yet"
+                    FeatureStatus.DOWNLOADING -> "AICore model is downloading"
+                    else -> "AICore unavailable on this device"
+                }
+                return Result.failure(IllegalStateException(msg))
+            }
+            val fullPrompt = buildString {
+                if (systemInstruction.isNotBlank()) {
+                    appendLine(systemInstruction.trim())
+                    appendLine()
+                }
+                append(prompt.trim())
+            }
+            val response = model.generateContent(
+                generateContentRequest(TextPart(fullPrompt)) {
+                    temperature = 0.1f
+                    topK = 10
+                    candidateCount = 1
+                    this.maxOutputTokens = maxOutputTokens
+                },
+            )
+            val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
+            if (text.isBlank()) {
+                Result.failure(IllegalStateException("AICore returned an empty response"))
+            } else {
+                Result.success(text)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun close() {
+        val current = client
+        client = null
+        if (current != null) {
+            runCatching { current.close() }
+        }
+    }
+}

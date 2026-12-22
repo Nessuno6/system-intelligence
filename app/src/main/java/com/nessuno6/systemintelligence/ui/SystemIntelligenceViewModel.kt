@@ -29,6 +29,8 @@ import com.nessuno6.systemintelligence.indexer.IndexEstimate
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
 import com.nessuno6.systemintelligence.indexer.IndexingProgress
+import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
+import com.nessuno6.systemintelligence.npu.AiCorePromptState
 import com.nessuno6.systemintelligence.npu.EmbeddingStatus
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.LocalLlmSpec
@@ -111,6 +113,7 @@ data class MainUiState(
     val isCheckingUpdate: Boolean = false,
     val downloadProgress: Float? = null,
     val localLlm: LocalLlmUiState = LocalLlmUiState(),
+    val aiCorePrompt: AiCorePromptState = AiCorePromptState(),
     val proposals: List<ProposedAction> = emptyList(),
     val isAnalyzingProposals: Boolean = false,
     val proposalStatusMessage: String = "",
@@ -206,7 +209,26 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val status = queryEngine.probeStatus()
             val plan = ModelSetupEstimator.inspect(ctx)
-            _state.update { it.copy(embeddingStatus = status, modelDownloadPlan = plan) }
+            val aiCore = AiCorePromptEngine.inspectStatus()
+            _state.update {
+                it.copy(
+                    embeddingStatus = status,
+                    modelDownloadPlan = plan,
+                    aiCorePrompt = aiCore,
+                )
+            }
+        }
+    }
+
+    fun downloadAiCorePromptModel() {
+        if (_state.value.aiCorePrompt.isDownloading) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(aiCorePrompt = it.aiCorePrompt.copy(label = "Downloading…", isDownloading = true))
+            }
+            AiCorePromptEngine.downloadIfNeeded()
+            val refreshed = AiCorePromptEngine.inspectStatus()
+            _state.update { it.copy(aiCorePrompt = refreshed) }
         }
     }
 
@@ -717,7 +739,11 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.isAnalyzingProposals) return
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(isAnalyzingProposals = true, proposalStatusMessage = "Analyzing…") }
-            val result = QwenActionAnalyzer.analyzeRecentItems(ctx, maxItems = 12)
+            val result = QwenActionAnalyzer.analyzeRecentItems(
+                context = ctx,
+                maxItems = 12,
+                mode = QwenActionAnalyzer.ExecutionMode.ON_DEMAND,
+            )
             val msg = result.fold(
                 onSuccess = { count -> if (count > 0) "$count new proposals" else "No new entries found" },
                 onFailure = { err -> err.message ?: "Unable to analyze" },
@@ -814,5 +840,6 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         super.onCleared()
         queryEngine.close()
+        AiCorePromptEngine.close()
     }
 }

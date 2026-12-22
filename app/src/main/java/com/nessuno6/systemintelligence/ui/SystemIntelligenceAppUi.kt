@@ -1078,7 +1078,7 @@ private fun ProposalsTab(
                 OneUiCardGroup {
                     OneUiProgressBarSection(
                         progress = null,
-                        leftLabel = "Qwen 4B analyzing…",
+                        leftLabel = "Analyzing…",
                         rightLabel = "",
                         modifier = Modifier.padding(16.dp),
                     )
@@ -1117,7 +1117,7 @@ private fun ProposalsTab(
                         if (filter == ProposalStatus.PENDING) {
                             Spacer(Modifier.height(14.dp))
                             OneUiCapsuleButton(
-                                text = if (state.isAnalyzingProposals) "Analyzing…" else "Scan with Qwen 4B",
+                                text = if (state.isAnalyzingProposals) "Analyzing…" else "Scan now",
                                 enabled = !state.isAnalyzingProposals,
                                 onClick = { viewModel.runQwenProposalScan() },
                             )
@@ -1297,40 +1297,53 @@ private fun SettingsTab(
         item {
             OneUiSectionLabel("ON-DEVICE MODELS")
             OneUiCardGroup {
+                val aiCore = state.aiCorePrompt
+                OneUiListRow(
+                    title = "On-demand (AICore)",
+                    value = aiCore.label,
+                    showDivider = true,
+                    onClick = if (aiCore.isDownloadable) {
+                        { viewModel.downloadAiCorePromptModel() }
+                    } else {
+                        null
+                    },
+                    trailing = if (aiCore.isDownloadable) {
+                        { OneUiTextButton("Download") { viewModel.downloadAiCorePromptModel() } }
+                    } else {
+                        null
+                    },
+                )
+
                 val llm = state.localLlm
-                LocalLlmManager.CATALOG.forEachIndexed { idx, spec ->
-                    val downloaded = spec.id in llm.downloadedIds
-                    val downloading = llm.downloadingModelId == spec.id
-                    val selected = llm.selectedModelId == spec.id && downloaded
-                    OneUiListRow(
-                        title = spec.name,
-                        value = when {
-                            downloading -> "${(llm.downloadProgress * 100).toInt()}%"
-                            selected -> "Active • ${spec.approxSizeLabel}"
-                            downloaded -> "Downloaded • ${spec.approxSizeLabel}"
-                            else -> spec.approxSizeLabel
-                        },
-                        showDivider = true,
-                        onClick = {
-                            if (downloaded) viewModel.selectLocalLlm(spec)
-                            else if (!downloading) viewModel.downloadLocalLlm(spec)
-                        },
-                        trailing = {
-                            when {
-                                downloading -> OneUiTextButton("Cancel") { viewModel.cancelLocalLlmDownload() }
-                                downloaded -> OneUiTextButton("Remove") { viewModel.deleteLocalLlm(spec) }
-                                else -> OneUiTextButton("Download") { viewModel.downloadLocalLlm(spec) }
-                            }
-                        },
+                val spec = LocalLlmManager.OVERNIGHT_MODEL
+                val downloaded = spec.id in llm.downloadedIds
+                val downloading = llm.downloadingModelId == spec.id
+                OneUiListRow(
+                    title = "Overnight (${spec.name})",
+                    value = when {
+                        downloading -> "${(llm.downloadProgress * 100).toInt()}%"
+                        downloaded -> "Ready • ${spec.approxSizeLabel}"
+                        else -> spec.approxSizeLabel
+                    },
+                    showDivider = true,
+                    onClick = {
+                        if (!downloaded && !downloading) viewModel.downloadLocalLlm(spec)
+                    },
+                    trailing = {
+                        when {
+                            downloading -> OneUiTextButton("Cancel") { viewModel.cancelLocalLlmDownload() }
+                            downloaded -> OneUiTextButton("Remove") { viewModel.deleteLocalLlm(spec) }
+                            else -> OneUiTextButton("Download") { viewModel.downloadLocalLlm(spec) }
+                        }
+                    },
+                )
+                if (downloading) {
+                    OneUiProgressBarSection(
+                        progress = llm.downloadProgress,
+                        leftLabel = "Downloading ${spec.name}",
+                        rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     )
-                    if (downloading) {
-                        OneUiProgressBarSection(
-                            progress = llm.downloadProgress,
-                            leftLabel = "Downloading ${spec.name}",
-                            rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                        )
-                    }
                 }
                 ToggleRow(
                     title = "GPU acceleration",
