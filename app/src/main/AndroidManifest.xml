@@ -45,6 +45,14 @@
         android:resizeableActivity="true"
         android:theme="@style/Theme.SystemIntelligence">
 
+        <!-- GPU backend libraries for LiteRT-LM on-device models -->
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

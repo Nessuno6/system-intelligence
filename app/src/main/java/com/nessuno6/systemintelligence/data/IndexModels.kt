@@ -201,6 +201,14 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("avatars_uprighted_v3", false)
         set(value) = prefs.edit().putBoolean("avatars_uprighted_v3", value).apply()
 
+    var selectedLocalLlmId: String
+        get() = prefs.getString("selected_local_llm_id", "gemma-4-e2b").orEmpty().ifBlank { "gemma-4-e2b" }
+        set(value) = prefs.edit().putString("selected_local_llm_id", value).apply()
+
+    var localLlmUseGpu: Boolean
+        get() = prefs.getBoolean("local_llm_use_gpu", true)
+        set(value) = prefs.edit().putBoolean("local_llm_use_gpu", value).apply()
+
     fun updateTimingEma(current: Float, batchElapsedMs: Long, batchCount: Int): Float {
         if (batchCount <= 0 || batchElapsedMs <= 0L) return current
         val observed = (batchElapsedMs.toFloat() / batchCount.toFloat()).coerceIn(1f, 30_000f)

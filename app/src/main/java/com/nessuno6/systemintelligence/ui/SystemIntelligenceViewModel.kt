@@ -27,6 +27,9 @@ import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
 import com.nessuno6.systemintelligence.indexer.IndexingProgress
 import com.nessuno6.systemintelligence.npu.EmbeddingStatus
+import com.nessuno6.systemintelligence.npu.LocalLlmManager
+import com.nessuno6.systemintelligence.npu.LocalLlmSpec
+import com.nessuno6.systemintelligence.npu.LocalLlmUiState
 import com.nessuno6.systemintelligence.npu.ModelDownloadPlan
 import com.nessuno6.systemintelligence.npu.ModelSetupEstimator
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
@@ -103,6 +106,7 @@ data class MainUiState(
     val updateCheckMessage: String = "",
     val isCheckingUpdate: Boolean = false,
     val downloadProgress: Float? = null,
+    val localLlm: LocalLlmUiState = LocalLlmUiState(),
 )
 
 class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
@@ -126,6 +130,12 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        viewModelScope.launch {
+            LocalLlmManager.state.collect { llm ->
+                _state.update { it.copy(localLlm = llm) }
+            }
+        }
+        LocalLlmManager.refreshState(ctx)
         refreshAll()
         probeNpuStatus()
     }
@@ -670,6 +680,28 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         return found.values.sortedByDescending { it.queryCount }
+    }
+
+    fun selectLocalLlm(spec: LocalLlmSpec) {
+        LocalLlmManager.selectModel(ctx, spec.id)
+    }
+
+    fun downloadLocalLlm(spec: LocalLlmSpec) {
+        LocalLlmManager.startDownload(ctx, spec)
+    }
+
+    fun cancelLocalLlmDownload() {
+        LocalLlmManager.cancelDownload()
+    }
+
+    fun deleteLocalLlm(spec: LocalLlmSpec) {
+        viewModelScope.launch {
+            LocalLlmManager.deleteModel(ctx, spec)
+        }
+    }
+
+    fun setLocalLlmUseGpu(useGpu: Boolean) {
+        LocalLlmManager.setUseGpu(ctx, useGpu)
     }
 
     override fun onCleared() {

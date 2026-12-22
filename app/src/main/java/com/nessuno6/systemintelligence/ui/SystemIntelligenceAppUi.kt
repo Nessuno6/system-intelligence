@@ -103,6 +103,7 @@ import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.PersonCluster
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
+import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiAction
 import com.nessuno6.systemintelligence.oneui.OneUiBottomEdgeVeil
@@ -1102,14 +1103,60 @@ private fun SettingsTab(
         bottomBar = bottomBar,
     ) {
         item {
+            OneUiSectionLabel("ON-DEVICE MODELS")
+            OneUiCardGroup {
+                val llm = state.localLlm
+                LocalLlmManager.CATALOG.forEachIndexed { idx, spec ->
+                    val downloaded = spec.id in llm.downloadedIds
+                    val downloading = llm.downloadingModelId == spec.id
+                    val selected = llm.selectedModelId == spec.id && downloaded
+                    OneUiListRow(
+                        title = spec.name,
+                        value = when {
+                            downloading -> "${(llm.downloadProgress * 100).toInt()}%"
+                            selected -> "Active • ${spec.approxSizeLabel}"
+                            downloaded -> "Downloaded • ${spec.approxSizeLabel}"
+                            else -> spec.approxSizeLabel
+                        },
+                        showDivider = true,
+                        onClick = {
+                            if (downloaded) viewModel.selectLocalLlm(spec)
+                            else if (!downloading) viewModel.downloadLocalLlm(spec)
+                        },
+                        trailing = {
+                            when {
+                                downloading -> OneUiTextButton("Cancel") { viewModel.cancelLocalLlmDownload() }
+                                downloaded -> OneUiTextButton("Remove") { viewModel.deleteLocalLlm(spec) }
+                                else -> OneUiTextButton("Download") { viewModel.downloadLocalLlm(spec) }
+                            }
+                        },
+                    )
+                    if (downloading) {
+                        OneUiProgressBarSection(
+                            progress = llm.downloadProgress,
+                            leftLabel = "Downloading ${spec.name}",
+                            rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+                ToggleRow(
+                    title = "GPU acceleration",
+                    summary = null,
+                    checked = llm.useGpu,
+                    showDivider = false,
+                ) {
+                    viewModel.setLocalLlmUseGpu(it)
+                }
+            }
+        }
+
+        item {
             OneUiSectionLabel("NIGHTTIME SCHEDULE")
             OneUiCardGroup {
                 OneUiListRow(
                     title = "Index while charging",
                     value = NighttimeScheduler.formatWindow(state.nightStartHour, state.nightEndHour),
-                    summary = "Only runs automatically overnight while plugged in.",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.NightsStay), // ONEUI-FALLBACK
-                    leadingCircleColor = Color(0xFF5B63F6),
                     showDivider = false,
                 )
                 Row(
@@ -1127,13 +1174,8 @@ private fun SettingsTab(
                     }
                 }
                 OneUiListRow(
-                    title = "Alarms & reminders permission",
-                    value = if (state.permissions.exactAlarms) "Allowed" else "Tap to allow",
-                    summary = if (state.permissions.exactAlarms) {
-                        "Exact nighttime scan scheduling is active."
-                    } else {
-                        "Grant Alarms & reminders so scans start on time every night while charging."
-                    },
+                    title = "Alarms & reminders",
+                    value = if (state.permissions.exactAlarms) "Allowed" else "Allow",
                     showDivider = false,
                     onClick = { viewModel.openExactAlarmPermissionSettings() },
                 )
@@ -1144,15 +1186,15 @@ private fun SettingsTab(
             OneUiSectionLabel("SECURITY")
             OneUiCardGroup {
                 ToggleRow(
-                    title = "App Lock (Fingerprint / PIN)",
-                    summary = "Verify your identity before opening System Intelligence",
+                    title = "App Lock",
+                    summary = null,
                     checked = state.appLockEnabled,
                 ) {
                     viewModel.setSourceEnabled("app_lock", it)
                 }
                 ToggleRow(
                     title = "Block screenshots",
-                    summary = "Hide screen contents from screenshots and recents",
+                    summary = null,
                     checked = state.screenPrivacyLock,
                     showDivider = false,
                 ) {
@@ -1167,8 +1209,6 @@ private fun SettingsTab(
                 OneUiListRow(
                     title = "Software update",
                     value = state.updateCheckMessage.ifBlank { "Version ${BuildConfig.VERSION_NAME}" },
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.SystemUpdate), // ONEUI-FALLBACK
-                    leadingCircleColor = c.accent,
                     showDivider = false,
                 )
                 state.downloadProgress?.let { prog ->
@@ -1204,9 +1244,6 @@ private fun SettingsTab(
             OneUiCardGroup {
                 OneUiListRow(
                     title = "Developer options",
-                    summary = "Per-source indexing, NPU diagnostics, 24h notification history & API",
-                    leadingIcon = rememberVectorPainter(Icons.Rounded.Code), // ONEUI-FALLBACK
-                    leadingCircleColor = c.onSurfaceVariant,
                     showDivider = false,
                     onClick = onOpenDeveloperOptions,
                 )
@@ -1693,7 +1730,7 @@ private suspend fun loadSmallAppIcon(context: Context, pkg: String): ImageBitmap
 @Composable
 private fun ToggleRow(
     title: String,
-    summary: String,
+    summary: String? = null,
     checked: Boolean,
     showDivider: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,

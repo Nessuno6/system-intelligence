@@ -13,6 +13,7 @@ import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
+import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import kotlinx.coroutines.runBlocking
 
@@ -90,6 +91,29 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("matched", res.matched)
                     putInt("created", res.created)
                     putInt("merged", res.merged)
+                }
+            }
+            METHOD_LOCAL_LLM_STATUS -> {
+                val active = LocalLlmManager.activeDownloadedSpec(ctx)
+                Bundle().apply {
+                    putBoolean("ready", active != null)
+                    putString("model_id", active?.id.orEmpty())
+                    putString("model_name", active?.name.orEmpty())
+                    putString("backend", if (prefs.localLlmUseGpu) "GPU" else "CPU")
+                }
+            }
+            METHOD_RUN_LOCAL_LLM -> {
+                val prompt = arg ?: extras?.getString("prompt").orEmpty()
+                val system = extras?.getString("system").orEmpty()
+                val active = LocalLlmManager.activeDownloadedSpec(ctx)
+                val result = runBlocking {
+                    LocalLlmManager.runPrompt(ctx, system, prompt)
+                }
+                Bundle().apply {
+                    putBoolean("ok", result.isSuccess)
+                    putString("reply", result.getOrDefault(""))
+                    putString("error", result.exceptionOrNull()?.message.orEmpty())
+                    putString("model_name", active?.name.orEmpty())
                 }
             }
             else -> null
@@ -283,6 +307,8 @@ class IndexedFilesProvider : ContentProvider() {
 
         const val METHOD_EXPORT_PEOPLE_SYNC = "export_people_sync"
         const val METHOD_IMPORT_PEOPLE_SYNC = "import_people_sync"
+        const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
+        const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
         const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
 

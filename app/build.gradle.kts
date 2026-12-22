@@ -12,8 +12,8 @@ android {
         applicationId = "com.nessuno6.systemintelligence"
         minSdk = 26
         targetSdk = 37
-        versionCode = 28
-        versionName = "2.12.0"
+        versionCode = 29
+        versionName = "2.13.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Nessuno6\"")
         buildConfigField("String", "GITHUB_REPO", "\"system-intelligence\"")
@@ -85,6 +85,7 @@ dependencies {
     implementation(libs.onnxruntime.android)
     implementation(libs.litert)
     implementation(libs.litert.gpu)
+    implementation(libs.litertlm.android)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 
