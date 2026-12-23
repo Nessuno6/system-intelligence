@@ -31,7 +31,11 @@ import com.nessuno6.systemintelligence.indexer.IndexingCoordinator
 import com.nessuno6.systemintelligence.indexer.IndexingProgress
 import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import com.nessuno6.systemintelligence.npu.AiCorePromptState
+import com.nessuno6.systemintelligence.npu.AiPrivacyMode
+import com.nessuno6.systemintelligence.npu.CloudGeminiBroker
 import com.nessuno6.systemintelligence.npu.EmbeddingStatus
+import com.nessuno6.systemintelligence.npu.EncryptedGeminiKeyStore
+import com.nessuno6.systemintelligence.npu.GeminiApiKeyEntry
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.LocalLlmSpec
 import com.nessuno6.systemintelligence.npu.LocalLlmUiState
@@ -42,6 +46,7 @@ import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NpuInfo
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
+import com.nessuno6.systemintelligence.npu.ThinkingLevel
 import com.nessuno6.systemintelligence.provider.IndexedFilesProvider
 import com.nessuno6.systemintelligence.updater.GitHubUpdater
 import com.nessuno6.systemintelligence.updater.UpdateInfo
@@ -118,6 +123,21 @@ data class MainUiState(
     val proposals: List<ProposedAction> = emptyList(),
     val isAnalyzingProposals: Boolean = false,
     val proposalStatusMessage: String = "",
+    // Centralized Cloud AI Keys, Models & Privacy
+    val geminiKeys: List<GeminiApiKeyEntry> = emptyList(),
+    val geminiModel: String = CloudGeminiBroker.DEFAULT_GEMINI_MODEL,
+    val thinkingLevels: Map<String, ThinkingLevel> = emptyMap(),
+    val availableModels: List<String> = CloudGeminiBroker.PRESET_MODELS,
+    val isLoadingModels: Boolean = false,
+    val testingKeyId: String? = null,
+    val cloudAiMessage: String = "",
+    val aiPrivacyMode: AiPrivacyMode = AiPrivacyMode.PRIVATE_HYBRID,
+    val allowCollectionItemsInCloud: Boolean = true,
+    val allowCalendarInCloud: Boolean = false,
+    val allowNotificationsContactsInCloud: Boolean = false,
+    val allowPhotosFilesInCloud: Boolean = false,
+    val redactPiiBeforeCloud: Boolean = true,
+    val confirmBeforeCloudSend: Boolean = false,
 )
 
 class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
@@ -125,6 +145,8 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx = app.applicationContext
     private val db = IndexDatabase.getInstance(ctx)
     private val prefs = IndexPreferences(ctx)
+    private val keyStore = EncryptedGeminiKeyStore(ctx)
+    private val cloudBroker = CloudGeminiBroker(ctx)
     private val queryEngine = NpuEmbeddingEngine(ctx)
 
     private val _state = MutableStateFlow(MainUiState())
@@ -166,11 +188,25 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             val charging = NighttimeScheduler.isCharging(ctx)
             val night = NighttimeScheduler.isCurrentlyNightWindow(prefs)
             val proposals = db.getProposedActions(limit = 100)
+            val keys = keyStore.loadKeys()
+            val model = prefs.geminiModel
+            val models = (_state.value.availableModels + model).distinct()
 
             _state.update {
                 it.copy(
                     stats = stats,
                     proposals = proposals,
+                    geminiKeys = keys,
+                    geminiModel = model,
+                    availableModels = models,
+                    thinkingLevels = prefs.getAllThinkingLevels(models),
+                    aiPrivacyMode = prefs.aiPrivacyMode,
+                    allowCollectionItemsInCloud = prefs.allowCollectionItemsInCloud,
+                    allowCalendarInCloud = prefs.allowCalendarInCloud,
+                    allowNotificationsContactsInCloud = prefs.allowNotificationsContactsInCloud,
+                    allowPhotosFilesInCloud = prefs.allowPhotosFilesInCloud,
+                    redactPiiBeforeCloud = prefs.redactPiiBeforeCloud,
+                    confirmBeforeCloudSend = prefs.confirmBeforeCloudSend,
                     estimate = estimate,
                     recentRuns = runs,
                     clientApps = clients,
@@ -849,6 +885,140 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             db.deleteProposedAction(action.id)
             val updated = db.getProposedActions(limit = 100)
             _state.update { it.copy(proposals = updated) }
+        }
+    }
+
+    // ─── Centralized Cloud AI Keys, Models & Privacy ─────────────────────────────
+
+    fun addGeminiApiKey(label: String, apiKey: String) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = keyStore.loadKeys().toMutableList()
+            val entry = GeminiApiKeyEntry(
+                id = "key_${java.util.UUID.randomUUID().toString().take(8)}",
+                label = label.trim().ifBlank { "Gemini Key ${current.size + 1}" },
+                apiKey = cleanKey,
+                enabled = true,
+            )
+            current.add(entry)
+            keyStore.saveKeys(current)
+            refreshAll()
+            _state.update { it.copy(cloudAiMessage = "Saved ${entry.label}") }
+            testGeminiApiKey(entry.id)
+            refreshAvailableModels(silent = true)
+        }
+    }
+
+    fun toggleGeminiApiKey(keyId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = keyStore.loadKeys().map { if (it.id == keyId) it.copy(enabled = enabled) else it }
+            keyStore.saveKeys(updated)
+            refreshAll()
+        }
+    }
+
+    fun deleteGeminiApiKey(keyId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = keyStore.loadKeys().filterNot { it.id == keyId }
+            keyStore.saveKeys(updated)
+            refreshAll()
+            _state.update { it.copy(cloudAiMessage = "API key removed") }
+        }
+    }
+
+    fun testGeminiApiKey(keyId: String) {
+        val entry = keyStore.loadKeys().firstOrNull { it.id == keyId } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(testingKeyId = keyId, cloudAiMessage = "Checking ${entry.label}…") }
+            val result = cloudBroker.testApiKey(entry.apiKey, prefs.geminiModel)
+            val updated = keyStore.loadKeys().map {
+                if (it.id == keyId) {
+                    it.copy(
+                        lastError = result.exceptionOrNull()?.message.orEmpty().take(140),
+                        lastUsedMs = System.currentTimeMillis(),
+                    )
+                } else {
+                    it
+                }
+            }
+            keyStore.saveKeys(updated)
+            refreshAll()
+            val msg = result.fold(
+                onSuccess = { "${entry.label} verified (${CloudGeminiBroker.displayNameFor(prefs.geminiModel)})" },
+                onFailure = { "Key error: ${it.message ?: "Failed"}" },
+            )
+            _state.update { it.copy(testingKeyId = null, cloudAiMessage = msg) }
+        }
+    }
+
+    fun setGeminiModel(model: String) {
+        prefs.geminiModel = model
+        _state.update { s ->
+            val models = (s.availableModels + prefs.geminiModel).distinct()
+            s.copy(
+                geminiModel = prefs.geminiModel,
+                availableModels = models,
+                thinkingLevels = prefs.getAllThinkingLevels(models),
+            )
+        }
+    }
+
+    fun setThinkingLevel(modelId: String, level: ThinkingLevel) {
+        prefs.setThinkingLevel(modelId, level)
+        _state.update { s -> s.copy(thinkingLevels = s.thinkingLevels + (modelId to level)) }
+    }
+
+    fun refreshAvailableModels(silent: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(isLoadingModels = true) }
+            cloudBroker.fetchAvailableModels().fold(
+                onSuccess = { fetched ->
+                    val merged = (CloudGeminiBroker.PRESET_MODELS + fetched).distinct()
+                    _state.update {
+                        it.copy(
+                            availableModels = merged,
+                            thinkingLevels = prefs.getAllThinkingLevels(merged),
+                            isLoadingModels = false,
+                            cloudAiMessage = if (!silent) "${fetched.size} models loaded" else it.cloudAiMessage,
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _state.update {
+                        it.copy(
+                            isLoadingModels = false,
+                            cloudAiMessage = if (!silent) (err.message ?: "Failed to load models") else it.cloudAiMessage,
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun setAiPrivacyMode(mode: AiPrivacyMode) {
+        prefs.aiPrivacyMode = mode
+        _state.update { it.copy(aiPrivacyMode = mode) }
+    }
+
+    fun setAiPrivacyFlag(flag: String, enabled: Boolean) {
+        when (flag) {
+            "collection" -> prefs.allowCollectionItemsInCloud = enabled
+            "calendar" -> prefs.allowCalendarInCloud = enabled
+            "notif_contacts" -> prefs.allowNotificationsContactsInCloud = enabled
+            "photos_files" -> prefs.allowPhotosFilesInCloud = enabled
+            "redact_pii" -> prefs.redactPiiBeforeCloud = enabled
+            "confirm_send" -> prefs.confirmBeforeCloudSend = enabled
+        }
+        _state.update {
+            it.copy(
+                allowCollectionItemsInCloud = prefs.allowCollectionItemsInCloud,
+                allowCalendarInCloud = prefs.allowCalendarInCloud,
+                allowNotificationsContactsInCloud = prefs.allowNotificationsContactsInCloud,
+                allowPhotosFilesInCloud = prefs.allowPhotosFilesInCloud,
+                redactPiiBeforeCloud = prefs.redactPiiBeforeCloud,
+                confirmBeforeCloudSend = prefs.confirmBeforeCloudSend,
+            )
         }
     }
 

@@ -1,10 +1,12 @@
 package com.nessuno6.systemintelligence
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import com.nessuno6.systemintelligence.provider.IndexedFilesProvider
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,6 +53,8 @@ import com.nessuno6.systemintelligence.ui.SystemIntelligenceViewModel
 
 class MainActivity : FragmentActivity() {
 
+    private var pendingAiSettingsSection by mutableStateOf<String?>(null)
+
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Permission result handled automatically by ModelDownloadService */ }
@@ -58,6 +62,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        consumeAiSettingsIntent(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -119,9 +124,25 @@ class MainActivity : FragmentActivity() {
                         },
                     )
                 } else {
-                    SystemIntelligenceRoot(vm)
+                    SystemIntelligenceRoot(
+                        viewModel = vm,
+                        initialOpenSection = pendingAiSettingsSection,
+                        onConsumeInitialSection = { pendingAiSettingsSection = null },
+                    )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeAiSettingsIntent(intent)
+    }
+
+    private fun consumeAiSettingsIntent(intent: Intent?) {
+        if (intent?.action == IndexedFilesProvider.ACTION_OPEN_AI_SETTINGS) {
+            pendingAiSettingsSection = intent.getStringExtra("section").orEmpty()
         }
     }
 

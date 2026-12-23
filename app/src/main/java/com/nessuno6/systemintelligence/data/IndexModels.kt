@@ -258,6 +258,65 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("enable_peer_compute_offload", true)
         set(value) = prefs.edit().putBoolean("enable_peer_compute_offload", value).apply()
 
+    // ─── Centralized Cloud AI Models & Privacy Policy (shared with companion apps) ───
+
+    var geminiModel: String
+        get() = prefs.getString("gemini_model", com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL)
+            .orEmpty().ifBlank { com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL }
+        set(value) = prefs.edit().putString(
+            "gemini_model",
+            value.trim().ifBlank { com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL },
+        ).apply()
+
+    fun getThinkingLevel(modelId: String): com.nessuno6.systemintelligence.npu.ThinkingLevel {
+        val stored = prefs.getString("thinking_level_$modelId", null)
+        if (stored != null) return com.nessuno6.systemintelligence.npu.ThinkingLevel.fromName(stored)
+        return com.nessuno6.systemintelligence.npu.CloudGeminiBroker.MODEL_CATALOG
+            .firstOrNull { it.id == modelId }?.defaultThinking
+            ?: com.nessuno6.systemintelligence.npu.ThinkingLevel.AUTO
+    }
+
+    fun setThinkingLevel(modelId: String, level: com.nessuno6.systemintelligence.npu.ThinkingLevel) {
+        prefs.edit().putString("thinking_level_$modelId", level.name).apply()
+    }
+
+    fun getAllThinkingLevels(modelIds: Collection<String>): Map<String, com.nessuno6.systemintelligence.npu.ThinkingLevel> =
+        modelIds.associateWith { getThinkingLevel(it) }
+
+    var activeKeyCursor: Int
+        get() = prefs.getInt("active_key_cursor", 0)
+        set(value) = prefs.edit().putInt("active_key_cursor", value.coerceAtLeast(0)).apply()
+
+    var aiPrivacyMode: com.nessuno6.systemintelligence.npu.AiPrivacyMode
+        get() = com.nessuno6.systemintelligence.npu.AiPrivacyMode.fromKey(
+            prefs.getString("ai_privacy_mode", com.nessuno6.systemintelligence.npu.AiPrivacyMode.PRIVATE_HYBRID.key),
+        )
+        set(value) = prefs.edit().putString("ai_privacy_mode", value.key).apply()
+
+    var allowCollectionItemsInCloud: Boolean
+        get() = prefs.getBoolean("cloud_allow_collection", true)
+        set(value) = prefs.edit().putBoolean("cloud_allow_collection", value).apply()
+
+    var allowCalendarInCloud: Boolean
+        get() = prefs.getBoolean("cloud_allow_calendar", false)
+        set(value) = prefs.edit().putBoolean("cloud_allow_calendar", value).apply()
+
+    var allowNotificationsContactsInCloud: Boolean
+        get() = prefs.getBoolean("cloud_allow_notif_contacts", false)
+        set(value) = prefs.edit().putBoolean("cloud_allow_notif_contacts", value).apply()
+
+    var allowPhotosFilesInCloud: Boolean
+        get() = prefs.getBoolean("cloud_allow_photos_files", false)
+        set(value) = prefs.edit().putBoolean("cloud_allow_photos_files", value).apply()
+
+    var redactPiiBeforeCloud: Boolean
+        get() = prefs.getBoolean("cloud_redact_pii", true)
+        set(value) = prefs.edit().putBoolean("cloud_redact_pii", value).apply()
+
+    var confirmBeforeCloudSend: Boolean
+        get() = prefs.getBoolean("cloud_confirm_before_send", false)
+        set(value) = prefs.edit().putBoolean("cloud_confirm_before_send", value).apply()
+
     fun updateTimingEma(current: Float, batchElapsedMs: Long, batchCount: Int): Float {
         if (batchCount <= 0 || batchElapsedMs <= 0L) return current
         val observed = (batchElapsedMs.toFloat() / batchCount.toFloat()).coerceIn(1f, 30_000f)

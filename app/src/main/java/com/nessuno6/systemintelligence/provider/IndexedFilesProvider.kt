@@ -14,6 +14,7 @@ import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
 import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
+import com.nessuno6.systemintelligence.npu.CloudGeminiBroker
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
@@ -246,6 +247,65 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("proposals_applied", stats.proposalsApplied)
                 }
             }
+            METHOD_AI_CONFIG_STATUS -> {
+                val broker = CloudGeminiBroker(ctx)
+                val model = prefs.geminiModel
+                val thinking = prefs.getThinkingLevel(model)
+                val aiCoreReady = runBlocking { AiCorePromptEngine.inspectStatus().isReady }
+                val activeLocal = LocalLlmManager.activeDownloadedSpec(ctx)
+                Bundle().apply {
+                    putBoolean("has_api_keys", broker.hasEnabledKeys())
+                    putInt("active_key_count", broker.activeKeyCount())
+                    putString("gemini_model", model)
+                    putString("gemini_model_display", CloudGeminiBroker.displayNameFor(model))
+                    putString("thinking_level", thinking.name)
+                    putString("thinking_label", thinking.label)
+                    putString("privacy_mode", prefs.aiPrivacyMode.key)
+                    putBoolean("allow_collection_cloud", prefs.allowCollectionItemsInCloud)
+                    putBoolean("allow_calendar_cloud", prefs.allowCalendarInCloud)
+                    putBoolean("allow_notif_contacts_cloud", prefs.allowNotificationsContactsInCloud)
+                    putBoolean("allow_photos_files_cloud", prefs.allowPhotosFilesInCloud)
+                    putBoolean("redact_pii", prefs.redactPiiBeforeCloud)
+                    putBoolean("confirm_before_send", prefs.confirmBeforeCloudSend)
+                    putBoolean("local_llm_ready", aiCoreReady || activeLocal != null)
+                    putString(
+                        "local_llm_name",
+                        when {
+                            aiCoreReady && activeLocal != null -> "Gemini Nano · ${activeLocal.name}"
+                            aiCoreReady -> "Gemini Nano (AICore)"
+                            activeLocal != null -> activeLocal.name
+                            else -> ""
+                        },
+                    )
+                }
+            }
+            METHOD_RUN_CLOUD_GEMINI -> {
+                val prompt = arg ?: extras?.getString("prompt").orEmpty()
+                val temperature = extras?.getDouble("temperature", 0.25) ?: 0.25
+                val responseMimeType = extras?.getString("response_mime_type")?.takeIf { it.isNotBlank() }
+                val maxOutputTokens = extras?.getInt("max_output_tokens", 0)?.takeIf { it > 0 }
+                val mediaUri = extras?.getString("media_uri")?.takeIf { it.isNotBlank() }
+                val mediaKind = extras?.getString("media_kind")?.takeIf { it.isNotBlank() }
+                val audioMimeType = extras?.getString("audio_mime_type")?.takeIf { it.isNotBlank() }
+                val broker = CloudGeminiBroker(ctx)
+                val res = runBlocking {
+                    broker.generateContent(
+                        prompt = prompt,
+                        temperature = temperature,
+                        responseMimeType = responseMimeType,
+                        maxOutputTokens = maxOutputTokens,
+                        mediaUri = mediaUri,
+                        mediaKind = mediaKind,
+                        audioMimeType = audioMimeType,
+                    )
+                }
+                Bundle().apply {
+                    putBoolean("ok", res.isSuccess)
+                    putString("reply", res.getOrNull().orEmpty())
+                    putString("error", res.exceptionOrNull()?.message.orEmpty())
+                    putString("model_id", prefs.geminiModel)
+                }
+            }
             else -> null
         }
     }
@@ -446,9 +506,12 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
         const val METHOD_PROPOSE_ACTIONS = "propose_actions"
+        const val METHOD_AI_CONFIG_STATUS = "ai_config_status"
+        const val METHOD_RUN_CLOUD_GEMINI = "run_cloud_gemini"
         const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
         const val ACTION_NIGHTTIME_SYNC_READY = "com.nessuno6.systemintelligence.ACTION_NIGHTTIME_SYNC_READY"
         const val ACTION_REQUEST_PEER_OFFLOAD = "com.nessuno6.systemintelligence.ACTION_REQUEST_PEER_OFFLOAD"
+        const val ACTION_OPEN_AI_SETTINGS = "com.nessuno6.systemintelligence.ACTION_OPEN_AI_SETTINGS"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
 
         private fun sendBesBroadcastIfApproved(context: android.content.Context, action: String) {

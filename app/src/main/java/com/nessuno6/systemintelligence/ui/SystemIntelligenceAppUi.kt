@@ -136,10 +136,29 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
-fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
+fun SystemIntelligenceRoot(
+    viewModel: SystemIntelligenceViewModel,
+    initialOpenSection: String? = null,
+    onConsumeInitialSection: () -> Unit = {},
+) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showDeveloperOptions by rememberSaveable { mutableStateOf(false) }
+    var showApiKeysSheet by rememberSaveable { mutableStateOf(false) }
+    var showCloudModelSheet by rememberSaveable { mutableStateOf(false) }
+    var showAiPrivacySheet by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(initialOpenSection) {
+        if (initialOpenSection != null) {
+            selectedTab = 5 // Settings tab
+            when (initialOpenSection) {
+                "keys" -> showApiKeysSheet = true
+                "models" -> showCloudModelSheet = true
+                "privacy" -> showAiPrivacySheet = true
+            }
+            onConsumeInitialSection()
+        }
+    }
 
     val navItems = listOf(
         OneUiNavItem(
@@ -195,6 +214,9 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                         viewModel = viewModel,
                         hasFloatingBottomBar = false,
                         onOpenDeveloperOptions = { showDeveloperOptions = true },
+                        onOpenApiKeys = { showApiKeysSheet = true },
+                        onOpenCloudModels = { showCloudModelSheet = true },
+                        onOpenAiPrivacy = { showAiPrivacySheet = true },
                     )
                 }
             }
@@ -210,6 +232,9 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                     hazeState = hazeState,
                     hasFloatingBottomBar = true,
                     onOpenDeveloperOptions = { showDeveloperOptions = true },
+                    onOpenApiKeys = { showApiKeysSheet = true },
+                    onOpenCloudModels = { showCloudModelSheet = true },
+                    onOpenAiPrivacy = { showAiPrivacySheet = true },
                 )
                 OneUiFloatingBottomBar(
                     items = navItems,
@@ -248,6 +273,30 @@ fun SystemIntelligenceRoot(viewModel: SystemIntelligenceViewModel) {
                 state = state,
                 viewModel = viewModel,
                 onDismiss = { showDeveloperOptions = false },
+            )
+        }
+
+        if (showApiKeysSheet) {
+            CloudApiKeysSheet(
+                state = state,
+                viewModel = viewModel,
+                onDismiss = { showApiKeysSheet = false },
+            )
+        }
+
+        if (showCloudModelSheet) {
+            CloudModelSelectorSheet(
+                state = state,
+                viewModel = viewModel,
+                onDismiss = { showCloudModelSheet = false },
+            )
+        }
+
+        if (showAiPrivacySheet) {
+            CloudAiPrivacySheet(
+                state = state,
+                viewModel = viewModel,
+                onDismiss = { showAiPrivacySheet = false },
             )
         }
     }
@@ -304,6 +353,9 @@ private fun TabContent(
     hazeState: HazeState = remember { HazeState() },
     hasFloatingBottomBar: Boolean,
     onOpenDeveloperOptions: () -> Unit,
+    onOpenApiKeys: () -> Unit,
+    onOpenCloudModels: () -> Unit,
+    onOpenAiPrivacy: () -> Unit,
 ) {
     // Pass an empty spacer slot to OneUiHeroScaffold when the persistent floating bottom bar is mounted above
     val spacerBar: (@Composable (Modifier) -> Unit)? = if (hasFloatingBottomBar) {
@@ -317,7 +369,16 @@ private fun TabContent(
         2 -> SearchTab(state, viewModel, hazeState, hasFloatingBottomBar)
         3 -> ProposalsTab(state, viewModel, hazeState, spacerBar)
         4 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
-        else -> SettingsTab(state, viewModel, hazeState, spacerBar, onOpenDeveloperOptions)
+        else -> SettingsTab(
+            state = state,
+            viewModel = viewModel,
+            hazeState = hazeState,
+            bottomBar = spacerBar,
+            onOpenDeveloperOptions = onOpenDeveloperOptions,
+            onOpenApiKeys = onOpenApiKeys,
+            onOpenCloudModels = onOpenCloudModels,
+            onOpenAiPrivacy = onOpenAiPrivacy,
+        )
     }
 }
 
@@ -1283,8 +1344,24 @@ private fun SettingsTab(
     hazeState: HazeState,
     bottomBar: (@Composable (Modifier) -> Unit)?,
     onOpenDeveloperOptions: () -> Unit,
+    onOpenApiKeys: () -> Unit,
+    onOpenCloudModels: () -> Unit,
+    onOpenAiPrivacy: () -> Unit,
 ) {
     val c = OneUi.colors
+    val activeKeyCount = state.geminiKeys.count { it.enabled }
+    val keysValue = when {
+        state.geminiKeys.isEmpty() -> "Add key"
+        activeKeyCount == 1 -> "1 active"
+        else -> "$activeKeyCount active"
+    }
+    val modelDisplay = com.nessuno6.systemintelligence.npu.CloudGeminiBroker.displayNameFor(state.geminiModel)
+    val thinking = state.thinkingLevels[state.geminiModel] ?: com.nessuno6.systemintelligence.npu.ThinkingLevel.AUTO
+    val modelValue = if (thinking != com.nessuno6.systemintelligence.npu.ThinkingLevel.AUTO && !state.geminiModel.startsWith("gemma-")) {
+        "$modelDisplay · ${thinking.label}"
+    } else {
+        modelDisplay
+    }
 
     OneUiHeroScaffold(
         title = "Settings",
@@ -1294,6 +1371,31 @@ private fun SettingsTab(
         hazeState = hazeState,
         bottomBar = bottomBar,
     ) {
+        item {
+            OneUiSectionLabel("CLOUD AI & MODELS")
+            OneUiCardGroup {
+                OneUiListRow(
+                    title = "Gemini API keys",
+                    value = keysValue,
+                    showDivider = true,
+                    onClick = onOpenApiKeys,
+                )
+                OneUiListRow(
+                    title = "Model & thinking",
+                    value = modelValue,
+                    showDivider = true,
+                    onClick = onOpenCloudModels,
+                )
+                OneUiListRow(
+                    title = "AI privacy & API scope",
+                    value = state.aiPrivacyMode.label,
+                    summary = if (!state.allowCalendarInCloud) "Calendar stays strictly on-device" else "Scoped calendar matching active",
+                    showDivider = false,
+                    onClick = onOpenAiPrivacy,
+                )
+            }
+        }
+
         item {
             OneUiSectionLabel("ON-DEVICE MODELS")
             OneUiCardGroup {
