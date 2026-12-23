@@ -156,8 +156,30 @@ class IndexedFilesProvider : ContentProvider() {
 
                 val result = try {
                     runBlocking {
+                        val hasQwen = LocalLlmManager.activeDownloadedSpec(ctx) != null
                         val bmp = bitmap
-                        if (bmp != null && mode == QwenActionAnalyzer.ExecutionMode.ON_DEMAND) {
+                        // Prefer Qwen 3.5 9B whenever downloaded (much stronger than AICore Gemini Nano);
+                        // fall back to AICore (multimodal when image is present) if Qwen is not downloaded or fails.
+                        if (hasQwen) {
+                            val qwenRes = QwenActionAnalyzer.runInference(
+                                context = ctx,
+                                systemInstruction = system,
+                                prompt = enrichedPrompt,
+                                mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                            )
+                            if (qwenRes.isSuccess) {
+                                qwenRes
+                            } else if (bmp != null) {
+                                AiCorePromptEngine.generateWithImage(
+                                    bitmap = bmp,
+                                    systemInstruction = system,
+                                    prompt = enrichedPrompt,
+                                    maxOutputTokens = 512,
+                                ).map { it to "Gemini Nano (AICore)" }
+                            } else {
+                                qwenRes
+                            }
+                        } else if (bmp != null) {
                             val multi = AiCorePromptEngine.generateWithImage(
                                 bitmap = bmp,
                                 systemInstruction = system,

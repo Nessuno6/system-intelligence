@@ -174,16 +174,19 @@ object QwenActionAnalyzer {
         val overnightSpec = LocalLlmManager.activeDownloadedSpec(context)
         return when (mode) {
             ExecutionMode.ON_DEMAND -> {
+                if (overnightSpec != null) {
+                    val qwen = LocalLlmManager.runPrompt(context, systemInstruction, prompt)
+                    if (qwen.isSuccess) {
+                        return Result.success(qwen.getOrThrow() to overnightSpec.name)
+                    }
+                }
                 val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
                 if (aiCore.isSuccess) {
                     Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
-                } else if (overnightSpec != null) {
-                    LocalLlmManager.runPrompt(context, systemInstruction, prompt)
-                        .map { it to overnightSpec.name }
                 } else {
                     Result.failure(
                         aiCore.exceptionOrNull()
-                            ?: IllegalStateException("AICore unavailable and overnight model not downloaded"),
+                            ?: IllegalStateException("Download Qwen 3.5 9B or enable AICore in Settings"),
                     )
                 }
             }
