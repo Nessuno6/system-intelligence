@@ -1,9 +1,11 @@
 package com.nessuno6.systemintelligence.npu
 
+import android.graphics.Bitmap
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
 import com.google.mlkit.genai.prompt.Generation
 import com.google.mlkit.genai.prompt.GenerativeModel
+import com.google.mlkit.genai.prompt.ImagePart
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
 import kotlinx.coroutines.CancellationException
@@ -128,6 +130,62 @@ object AiCorePromptEngine {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
+        }
+    }
+
+    /**
+     * Runs multimodal image + text inference on AICore Gemini Nano when supported,
+     * falling back cleanly to text-only inference if the device's AICore image pipeline rejects it.
+     */
+    suspend fun generateWithImage(
+        bitmap: Bitmap,
+        systemInstruction: String,
+        prompt: String,
+        maxOutputTokens: Int = 512,
+    ): Result<String> {
+        val multimodal = mutex.withLock {
+            try {
+                val model = getOrCreateClient()
+                val status = model.checkStatus()
+                if (status != FeatureStatus.AVAILABLE) {
+                    val msg = when (status) {
+                        FeatureStatus.DOWNLOADABLE -> "AICore model not downloaded yet"
+                        FeatureStatus.DOWNLOADING -> "AICore model is downloading"
+                        else -> "AICore unavailable on this device"
+                    }
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+                val fullPrompt = buildString {
+                    if (systemInstruction.isNotBlank()) {
+                        appendLine(systemInstruction.trim())
+                        appendLine()
+                    }
+                    append(prompt.trim())
+                }
+                val response = model.generateContent(
+                    generateContentRequest(ImagePart(bitmap), TextPart(fullPrompt)) {
+                        temperature = 0.15f
+                        topK = 10
+                        candidateCount = 1
+                        this.maxOutputTokens = maxOutputTokens
+                    },
+                )
+                val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
+                if (text.isBlank()) {
+                    Result.failure(IllegalStateException("AICore multimodal returned empty response"))
+                } else {
+                    Result.success(text)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+        return if (multimodal.isSuccess) {
+            multimodal
+        } else {
+            generate(systemInstruction, prompt, maxOutputTokens)
         }
     }
 

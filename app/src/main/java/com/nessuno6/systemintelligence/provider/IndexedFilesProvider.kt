@@ -5,9 +5,14 @@ import android.content.ContentValues
 import android.content.UriMatcher
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
@@ -21,6 +26,7 @@ import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.tasks.await
 
 /**
  * Exported ContentProvider exposing System Intelligence's unified on-device index
@@ -120,13 +126,55 @@ class IndexedFilesProvider : ContentProvider() {
                 val prompt = arg ?: extras?.getString("prompt").orEmpty()
                 val system = extras?.getString("system").orEmpty()
                 val preferOvernight = extras?.getBoolean("prefer_overnight", false) ?: false
+                val mediaUriStr = extras?.getString("media_uri")?.takeIf { it.isNotBlank() }
+                val mediaKind = extras?.getString("media_kind")?.takeIf { it.isNotBlank() }
                 val mode = if (preferOvernight) {
                     QwenActionAnalyzer.ExecutionMode.OVERNIGHT
                 } else {
                     QwenActionAnalyzer.ExecutionMode.ON_DEMAND
                 }
-                val result = runBlocking {
-                    QwenActionAnalyzer.runInference(ctx, system, prompt, mode)
+
+                var bitmap: Bitmap? = null
+                var extractedOcr = ""
+                if (mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
+                    bitmap = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1280)
+                    if (bitmap != null) {
+                        extractedOcr = runBlocking { runOnDeviceOcr(bitmap) }
+                    }
+                }
+                val enrichedPrompt = if (extractedOcr.isNotBlank()) {
+                    buildString {
+                        appendLine(prompt.trim())
+                        appendLine()
+                        appendLine("<ocr>")
+                        appendLine(extractedOcr.take(3500))
+                        appendLine("</ocr>")
+                    }
+                } else {
+                    prompt
+                }
+
+                val result = try {
+                    runBlocking {
+                        val bmp = bitmap
+                        if (bmp != null && mode == QwenActionAnalyzer.ExecutionMode.ON_DEMAND) {
+                            val multi = AiCorePromptEngine.generateWithImage(
+                                bitmap = bmp,
+                                systemInstruction = system,
+                                prompt = enrichedPrompt,
+                                maxOutputTokens = 512,
+                            )
+                            if (multi.isSuccess) {
+                                Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
+                            } else {
+                                QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                            }
+                        } else {
+                            QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                        }
+                    }
+                } finally {
+                    bitmap?.let { if (!it.isRecycled) it.recycle() }
                 }
                 val pair = result.getOrNull()
                 Bundle().apply {
@@ -134,6 +182,7 @@ class IndexedFilesProvider : ContentProvider() {
                     putString("reply", pair?.first.orEmpty())
                     putString("error", result.exceptionOrNull()?.message.orEmpty())
                     putString("model_name", pair?.second.orEmpty())
+                    putString("extracted_ocr", extractedOcr)
                 }
             }
             METHOD_PROPOSE_ACTIONS -> {
@@ -471,6 +520,46 @@ class IndexedFilesProvider : ContentProvider() {
                     ),
                 )
             }
+        }
+    }
+
+    private fun decodeScaledBitmap(ctx: android.content.Context, uri: Uri, maxSide: Int): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return@runCatching null
+        var sample = 1
+        while (w / (sample * 2) >= maxSide || h / (sample * 2) >= maxSide) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            ?: return@runCatching null
+        val maxDim = maxOf(decoded.width, decoded.height)
+        if (maxDim <= maxSide) {
+            decoded
+        } else {
+            val scale = maxSide.toFloat() / maxDim.toFloat()
+            val scaled = Bitmap.createScaledBitmap(
+                decoded,
+                (decoded.width * scale).toInt().coerceAtLeast(1),
+                (decoded.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+            if (scaled !== decoded && !decoded.isRecycled) decoded.recycle()
+            scaled
+        }
+    }.getOrNull()
+
+    private suspend fun runOnDeviceOcr(bitmap: Bitmap): String {
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        return try {
+            recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().text.trim()
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            runCatching { recognizer.close() }
         }
     }
 
