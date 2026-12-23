@@ -89,8 +89,10 @@ class MainActivity : FragmentActivity() {
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner, state.appLockEnabled) {
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_STOP && state.appLockEnabled) {
-                            isUnlocked = false
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> vm.refreshAll()
+                            Lifecycle.Event.ON_STOP -> if (state.appLockEnabled) isUnlocked = false
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)

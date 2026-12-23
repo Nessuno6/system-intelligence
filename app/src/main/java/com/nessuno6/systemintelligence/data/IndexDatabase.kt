@@ -1580,6 +1580,45 @@ class IndexDatabase private constructor(context: Context) :
         writableDatabase.update("proposed_actions", cv, "id = ?", arrayOf(id.toString()))
     }
 
+    /**
+     * Cross-app action sync: marks matching PENDING proposals as APPROVED when the user
+     * already executed the action inside a companion app (e.g. My Collection).
+     */
+    @Synchronized
+    fun markProposalCompleted(
+        sourceItemId: String,
+        kind: ProposedActionKind? = null,
+        titleHint: String = "",
+    ): Int {
+        val pending = getProposedActions(statusFilter = ProposalStatus.PENDING, limit = 100)
+        if (pending.isEmpty()) return 0
+
+        val cleanSource = sourceItemId.trim()
+        val normHint = normalizeForMatch(titleHint)
+        var updated = 0
+
+        for (p in pending) {
+            if (kind != null && p.kind != kind) continue
+            val sourceMatches = cleanSource.isNotBlank() && p.sourceItemId == cleanSource
+            val titleMatches = if (normHint.length >= 4) {
+                val pTitle = normalizeForMatch(p.title)
+                val pSourceTitle = normalizeForMatch(p.sourceTitle)
+                (pTitle.length >= 4 && (pTitle == normHint || pTitle.contains(normHint) || normHint.contains(pTitle))) ||
+                    (pSourceTitle.length >= 4 && (pSourceTitle == normHint || pSourceTitle.contains(normHint) || normHint.contains(pSourceTitle)))
+            } else {
+                false
+            }
+            if (sourceMatches || titleMatches) {
+                updateProposalStatus(p.id, ProposalStatus.APPROVED)
+                updated++
+            }
+        }
+        return updated
+    }
+
+    private fun normalizeForMatch(raw: String): String =
+        raw.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+
     @Synchronized
     fun deleteProposedAction(id: Long) {
         writableDatabase.delete("proposed_actions", "id = ?", arrayOf(id.toString()))

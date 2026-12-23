@@ -16,6 +16,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
 import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
@@ -242,6 +243,21 @@ class IndexedFilesProvider : ContentProvider() {
                     putBoolean("ok", result.isSuccess)
                     putInt("created", result.getOrDefault(0))
                     putString("error", result.exceptionOrNull()?.message.orEmpty())
+                }
+            }
+            METHOD_MARK_PROPOSAL_COMPLETED -> {
+                val sourceId = extras?.getString("source_item_id").orEmpty()
+                val rawKind = extras?.getString("kind").orEmpty()
+                val kind = rawKind.takeIf { it.isNotBlank() }?.let { ProposedActionKind.fromKey(it) }
+                val title = arg ?: extras?.getString("title").orEmpty()
+                val updated = db.markProposalCompleted(
+                    sourceItemId = sourceId,
+                    kind = kind,
+                    titleHint = title,
+                )
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putInt("updated", updated)
                 }
             }
             METHOD_EXPORT_INDEX_SYNC -> {
@@ -635,6 +651,7 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
         const val METHOD_PROPOSE_ACTIONS = "propose_actions"
+        const val METHOD_MARK_PROPOSAL_COMPLETED = "mark_proposal_completed"
         const val METHOD_AI_CONFIG_STATUS = "ai_config_status"
         const val METHOD_RUN_CLOUD_GEMINI = "run_cloud_gemini"
         const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
