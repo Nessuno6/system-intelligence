@@ -248,6 +248,16 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("local_llm_use_gpu", true)
         set(value) = prefs.edit().putBoolean("local_llm_use_gpu", value).apply()
 
+    /** Sync scanned & analyzed data over Better Ecosystem Services' Intelligence plugin during the night. */
+    var enableNighttimeBesSync: Boolean
+        get() = prefs.getBoolean("enable_nighttime_bes_sync", true)
+        set(value) = prefs.edit().putBoolean("enable_nighttime_bes_sync", value).apply()
+
+    /** Nvidia Pair-style compute offload: send raw items to a charging paired peer for analysis and receive results back. */
+    var enablePeerComputeOffload: Boolean
+        get() = prefs.getBoolean("enable_peer_compute_offload", true)
+        set(value) = prefs.edit().putBoolean("enable_peer_compute_offload", value).apply()
+
     fun updateTimingEma(current: Float, batchElapsedMs: Long, batchCount: Int): Float {
         if (batchCount <= 0 || batchElapsedMs <= 0L) return current
         val observed = (batchElapsedMs.toFloat() / batchCount.toFloat()).coerceIn(1f, 30_000f)

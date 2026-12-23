@@ -61,6 +61,11 @@ class NighttimeIndexWorker(
             }
         }
 
+        // Sync freshly scanned/analyzed data & advertise charging compute capacity via Better Ecosystem Services
+        if (prefs.enableNighttimeBesSync) {
+            com.nessuno6.systemintelligence.provider.IndexedFilesProvider.notifyNighttimeSyncReady(applicationContext)
+        }
+
         if (!isManual) {
             NighttimeScheduler.scheduleNighttimeIndexing(applicationContext)
         }

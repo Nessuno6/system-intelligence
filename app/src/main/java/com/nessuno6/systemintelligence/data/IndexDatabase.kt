@@ -309,7 +309,9 @@ class IndexDatabase private constructor(context: Context) :
         readableDatabase.rawQuery(
             """
             SELECT * FROM indexed_items
-            WHERE type IN ('FILE', 'PHOTO', 'VIDEO') AND (short_description = '' OR short_description IS NULL)
+            WHERE id NOT LIKE 'peer:%'
+              AND type IN ('FILE', 'PHOTO', 'VIDEO')
+              AND (short_description = '' OR short_description IS NULL)
             ORDER BY timestamp_ms DESC
             LIMIT ?
             """.trimIndent(),
@@ -410,7 +412,7 @@ class IndexDatabase private constructor(context: Context) :
 
     fun countPendingEmbeddings(): Int {
         readableDatabase.rawQuery(
-            "SELECT COUNT(*) FROM indexed_items WHERE embedding IS NULL OR embedding_dim = 0",
+            "SELECT COUNT(*) FROM indexed_items WHERE id NOT LIKE 'peer:%' AND (embedding IS NULL OR embedding_dim = 0)",
             null,
         ).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
@@ -422,7 +424,7 @@ class IndexDatabase private constructor(context: Context) :
         readableDatabase.rawQuery(
             """
             SELECT * FROM indexed_items
-            WHERE embedding IS NULL OR embedding_dim = 0
+            WHERE id NOT LIKE 'peer:%' AND (embedding IS NULL OR embedding_dim = 0)
             ORDER BY timestamp_ms DESC
             LIMIT ?
             """.trimIndent(),
@@ -436,7 +438,7 @@ class IndexDatabase private constructor(context: Context) :
     }
 
     fun pruneMissingIds(type: IndexedType, existingIds: Set<String>) {
-        val current = getModifiedMap(type).keys
+        val current = getModifiedMap(type).keys.filterNot { it.startsWith("peer:") }.toSet()
         val toDelete = current - existingIds
         if (toDelete.isEmpty()) return
         val db = writableDatabase
@@ -1387,7 +1389,7 @@ class IndexDatabase private constructor(context: Context) :
 
     fun countTotalFaceScanMedia(): Int {
         readableDatabase.rawQuery(
-            "SELECT COUNT(*) FROM indexed_items WHERE type IN ('PHOTO', 'VIDEO') AND uri != ''",
+            "SELECT COUNT(*) FROM indexed_items WHERE id NOT LIKE 'peer:%' AND type IN ('PHOTO', 'VIDEO') AND uri != ''",
             null,
         ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
     }
@@ -1397,7 +1399,7 @@ class IndexDatabase private constructor(context: Context) :
             """
             SELECT COUNT(*) FROM face_scanned_photos s
             JOIN indexed_items i ON i.id = s.item_id
-            WHERE i.type IN ('PHOTO', 'VIDEO')
+            WHERE i.id NOT LIKE 'peer:%' AND i.type IN ('PHOTO', 'VIDEO')
             """.trimIndent(),
             null,
         ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
@@ -1409,7 +1411,7 @@ class IndexDatabase private constructor(context: Context) :
             """
             SELECT i.id, i.type, i.uri FROM indexed_items i
             LEFT JOIN face_scanned_photos s ON s.item_id = i.id
-            WHERE i.type IN ('PHOTO', 'VIDEO') AND i.uri != '' AND s.item_id IS NULL
+            WHERE i.id NOT LIKE 'peer:%' AND i.type IN ('PHOTO', 'VIDEO') AND i.uri != '' AND s.item_id IS NULL
             ORDER BY i.timestamp_ms DESC
             LIMIT ?
             """.trimIndent(),
@@ -1581,6 +1583,218 @@ class IndexDatabase private constructor(context: Context) :
     @Synchronized
     fun deleteProposedAction(id: Long) {
         writableDatabase.delete("proposed_actions", "id = ?", arrayOf(id.toString()))
+    }
+
+    // --- Cross-Device Nighttime Scanned Index Sync (via Better Ecosystem Services) ---
+
+    data class IndexSyncImportResult(
+        val receivedItems: Int,
+        val upsertedItems: Int,
+        val proposalsImported: Int,
+    )
+
+    fun countPendingRawWork(): Int {
+        val pendingEmb = countPendingEmbeddings()
+        val pendingFaces = (countTotalFaceScanMedia() - countFaceScannedMedia()).coerceAtLeast(0)
+        return pendingEmb + pendingFaces
+    }
+
+    /**
+     * Exports a chunk of locally scanned & analyzed items (metadata, descriptions, OCR/text,
+     * NPU embeddings, and pending action proposals) for encrypted overnight sync to paired devices.
+     * Excludes items previously imported from other peers (`peer:%`) to prevent echo loops.
+     */
+    fun exportIndexSyncJson(
+        sinceMs: Long = 0L,
+        limit: Int = 25,
+        offset: Int = 0,
+    ): Pair<String, Int> {
+        val itemsArr = org.json.JSONArray()
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM indexed_items
+            WHERE id NOT LIKE 'peer:%'
+              AND indexed_at_ms >= ?
+            ORDER BY indexed_at_ms DESC, timestamp_ms DESC
+            LIMIT ? OFFSET ?
+            """.trimIndent(),
+            arrayOf(sinceMs.toString(), limit.coerceIn(1, 60).toString(), offset.coerceAtLeast(0).toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val item = cursorToItem(c, includeEmbedding = true)
+                val obj = org.json.JSONObject().apply {
+                    put("id", item.id)
+                    put("type", item.type.key)
+                    put("title", item.title.take(180))
+                    put("subtitle", item.subtitle.take(180))
+                    put("short_description", item.shortDescription.take(260))
+                    put("body_text", item.bodyText.take(1200))
+                    put("tags", item.tags.take(300))
+                    put("mime_type", item.mimeType)
+                    put("path", item.path.take(260))
+                    put("size_bytes", item.sizeBytes)
+                    put("timestamp_ms", item.timestampMs)
+                    put("modified_ms", item.modifiedMs)
+                    put("indexed_at_ms", item.indexedAtMs)
+                    if (item.lat != null && item.lng != null) {
+                        put("lat", item.lat)
+                        put("lng", item.lng)
+                    }
+                    if (item.embedding != null && item.embedding.isNotEmpty()) {
+                        put("embedding_dim", item.embeddingDim)
+                        put("model_signature", item.modelSignature)
+                        put(
+                            "embedding_b64",
+                            android.util.Base64.encodeToString(
+                                floatArrayToBytes(item.embedding),
+                                android.util.Base64.NO_WRAP,
+                            ),
+                        )
+                    }
+                }
+                itemsArr.put(obj)
+            }
+        }
+
+        val proposalsArr = org.json.JSONArray()
+        if (offset == 0) {
+            for (p in getProposedActions(statusFilter = ProposalStatus.PENDING, limit = 25)) {
+                proposalsArr.put(
+                    org.json.JSONObject().apply {
+                        put("kind", p.kind.key)
+                        put("title", p.title)
+                        put("notes", p.notes)
+                        put("date_time_label", p.dateTimeLabel)
+                        put("start_epoch_ms", p.startEpochMs)
+                        put("end_epoch_ms", p.endEpochMs)
+                        put("location", p.location)
+                        put("source_item_id", p.sourceItemId)
+                        put("source_title", p.sourceTitle)
+                        put("model_name", p.modelName)
+                        put("created_at_ms", p.createdAtMs)
+                    },
+                )
+            }
+        }
+
+        val hasMore = itemsArr.length() >= limit.coerceIn(1, 60)
+        val root = org.json.JSONObject()
+            .put("version", 1)
+            .put("exported_at_ms", System.currentTimeMillis())
+            .put("offset", offset)
+            .put("has_more", hasMore)
+            .put("items", itemsArr)
+            .put("proposals", proposalsArr)
+        return root.toString() to itemsArr.length()
+    }
+
+    /**
+     * Imports a chunk of scanned/analyzed items and action proposals from a paired device.
+     * Remote item IDs are namespaced under `peer:<peerTag>:` so they never collide with local
+     * MediaStore/File IDs and are never pruned by local scans.
+     */
+    fun importIndexSyncJson(
+        peerId: String,
+        peerName: String,
+        rawJson: String,
+    ): IndexSyncImportResult {
+        val root = runCatching { org.json.JSONObject(rawJson) }.getOrNull()
+            ?: return IndexSyncImportResult(0, 0, 0)
+        val arr = root.optJSONArray("items") ?: org.json.JSONArray()
+        val peerTag = peerId.replace(Regex("[^A-Za-z0-9]"), "").take(8).ifBlank { "remote" }
+        val cleanPeer = peerName.trim().ifBlank { "Paired device" }
+
+        var upserted = 0
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val origId = obj.optString("id").trim()
+            if (origId.isEmpty() || origId.startsWith("peer:")) continue
+            val type = IndexedType.fromKey(obj.optString("type")) ?: IndexedType.FILE
+            val title = obj.optString("title").trim()
+            if (title.isEmpty()) continue
+
+            val embB64 = obj.optString("embedding_b64")
+            val embDim = obj.optInt("embedding_dim", 0)
+            val embVec = if (embB64.isNotBlank() && embDim > 0) {
+                runCatching {
+                    bytesToFloatArray(android.util.Base64.decode(embB64, android.util.Base64.DEFAULT))
+                }.getOrNull()?.takeIf { it.size == embDim }
+            } else {
+                null
+            }
+
+            val rawSub = obj.optString("subtitle").trim()
+            val subtitle = if (rawSub.contains(cleanPeer, ignoreCase = true)) {
+                rawSub
+            } else if (rawSub.isBlank()) {
+                cleanPeer
+            } else {
+                "$cleanPeer • $rawSub"
+            }
+            val rawTags = obj.optString("tags").trim()
+            val deviceTag = "device:$cleanPeer"
+            val tags = if (rawTags.contains(deviceTag, ignoreCase = true)) rawTags else "$rawTags $deviceTag".trim()
+
+            upsertItem(
+                IndexedItem(
+                    id = "peer:$peerTag:$origId",
+                    type = type,
+                    title = title,
+                    subtitle = subtitle,
+                    shortDescription = obj.optString("short_description"),
+                    bodyText = obj.optString("body_text"),
+                    tags = tags,
+                    uri = "",
+                    mimeType = obj.optString("mime_type"),
+                    path = obj.optString("path"),
+                    sizeBytes = obj.optLong("size_bytes", 0L),
+                    timestampMs = obj.optLong("timestamp_ms", 0L),
+                    modifiedMs = obj.optLong("modified_ms", 0L),
+                    indexedAtMs = obj.optLong("indexed_at_ms", System.currentTimeMillis()),
+                    lat = if (obj.has("lat")) obj.optDouble("lat") else null,
+                    lng = if (obj.has("lng")) obj.optDouble("lng") else null,
+                    embedding = embVec,
+                    embeddingDim = if (embVec != null) embDim else 0,
+                    modelSignature = if (embVec != null) obj.optString("model_signature") else "",
+                ),
+            )
+            upserted++
+        }
+
+        var proposalsImported = 0
+        val propArr = root.optJSONArray("proposals")
+        if (propArr != null) {
+            for (i in 0 until propArr.length()) {
+                val p = propArr.optJSONObject(i) ?: continue
+                val pTitle = p.optString("title").trim()
+                if (pTitle.length < 3) continue
+                val srcId = p.optString("source_item_id").let { if (it.isBlank()) "" else "peer:$peerTag:$it" }
+                if (hasProposalForSourceAndTitle(srcId, pTitle)) continue
+                insertProposedAction(
+                    ProposedAction(
+                        kind = ProposedActionKind.fromKey(p.optString("kind")),
+                        title = pTitle,
+                        notes = p.optString("notes"),
+                        dateTimeLabel = p.optString("date_time_label"),
+                        startEpochMs = p.optLong("start_epoch_ms", 0L),
+                        endEpochMs = p.optLong("end_epoch_ms", 0L),
+                        location = p.optString("location"),
+                        sourceItemId = srcId,
+                        sourceTitle = p.optString("source_title").ifBlank { cleanPeer },
+                        modelName = p.optString("model_name").ifBlank { "Synced from $cleanPeer" },
+                        status = ProposalStatus.PENDING,
+                        createdAtMs = p.optLong("created_at_ms", System.currentTimeMillis()),
+                    ),
+                )
+                proposalsImported++
+            }
+        }
+
+        return IndexSyncImportResult(
+            receivedItems = arr.length(),
+            upsertedItems = upserted,
+            proposalsImported = proposalsImported,
+        )
     }
 
     companion object {

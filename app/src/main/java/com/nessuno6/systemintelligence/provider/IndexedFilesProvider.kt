@@ -16,7 +16,9 @@ import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
 import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
+import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -150,6 +152,98 @@ class IndexedFilesProvider : ContentProvider() {
                     putBoolean("ok", result.isSuccess)
                     putInt("created", result.getOrDefault(0))
                     putString("error", result.exceptionOrNull()?.message.orEmpty())
+                }
+            }
+            METHOD_EXPORT_INDEX_SYNC -> {
+                val sinceMs = extras?.getLong("since_ms", 0L) ?: 0L
+                val limit = extras?.getInt("limit", 25) ?: 25
+                val offset = extras?.getInt("offset", 0) ?: 0
+                val (json, count) = db.exportIndexSyncJson(sinceMs = sinceMs, limit = limit, offset = offset)
+                Bundle().apply {
+                    putString("json", json)
+                    putInt("count", count)
+                }
+            }
+            METHOD_IMPORT_INDEX_SYNC -> {
+                val payload = arg ?: extras?.getString("json").orEmpty()
+                val peerId = extras?.getString("peer_id").orEmpty()
+                val peerName = extras?.getString("peer_name").orEmpty()
+                val res = db.importIndexSyncJson(peerId = peerId, peerName = peerName, rawJson = payload)
+                Bundle().apply {
+                    putInt("received", res.receivedItems)
+                    putInt("upserted", res.upsertedItems)
+                    putInt("proposals", res.proposalsImported)
+                }
+            }
+            METHOD_GET_COMPUTE_STATUS -> {
+                val charging = NighttimeScheduler.isCharging(ctx)
+                val isNight = NighttimeScheduler.isCurrentlyNightWindow(prefs)
+                val pending = db.countPendingRawWork()
+                val llmReady = runBlocking { AiCorePromptEngine.inspectStatus().isReady } ||
+                    LocalLlmManager.activeDownloadedSpec(ctx) != null
+                Bundle().apply {
+                    putBoolean("charging", charging)
+                    putBoolean("is_night_window", isNight)
+                    putInt("pending_work", pending)
+                    putBoolean("peer_offload_enabled", prefs.enablePeerComputeOffload)
+                    putBoolean("night_sync_enabled", prefs.enableNighttimeBesSync)
+                    putBoolean("local_llm_ready", llmReady)
+                    putString("model_signature", prefs.activeModelSignature)
+                }
+            }
+            METHOD_EXPORT_RAW_OFFLOAD -> {
+                val runLightScan = extras?.getBoolean("run_light_scan", false) ?: false
+                if (runLightScan) {
+                    runBlocking { runCatching { PeerOffloadAnalyzer.runLightweightMetadataScan(ctx) } }
+                }
+                val maxText = extras?.getInt("max_text", 8) ?: 8
+                val maxPhotos = extras?.getInt("max_photos", 2) ?: 2
+                val (json, count) = PeerOffloadAnalyzer.exportRawBatchForOffload(
+                    context = ctx,
+                    maxTextItems = maxText,
+                    maxPhotoItems = maxPhotos,
+                )
+                Bundle().apply {
+                    putString("json", json)
+                    putInt("count", count)
+                }
+            }
+            METHOD_ANALYZE_OFFLOAD_BATCH -> {
+                val rawBatch = arg ?: extras?.getString("json").orEmpty()
+                val requireCharging = extras?.getBoolean("require_charging", true) ?: true
+                if (requireCharging && !NighttimeScheduler.isCharging(ctx)) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putString("error", "Not charging")
+                    }
+                } else {
+                    val resultJson = runBlocking {
+                        PeerOffloadAnalyzer.analyzeOffloadBatch(
+                            context = ctx,
+                            rawBatchJson = rawBatch,
+                            shouldContinue = { !requireCharging || NighttimeScheduler.isCharging(ctx) },
+                        )
+                    }
+                    Bundle().apply {
+                        putBoolean("ok", true)
+                        putString("json", resultJson)
+                    }
+                }
+            }
+            METHOD_APPLY_OFFLOAD_RESULT -> {
+                val resultJson = arg ?: extras?.getString("json").orEmpty()
+                val peerName = extras?.getString("peer_name").orEmpty().ifBlank { "Paired device" }
+                val stats = PeerOffloadAnalyzer.applyOffloadResult(
+                    context = ctx,
+                    resultJson = resultJson,
+                    workerPeerName = peerName,
+                )
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putInt("items_updated", stats.itemsUpdated)
+                    putInt("embeddings_applied", stats.embeddingsApplied)
+                    putInt("faces_applied", stats.facesApplied)
+                    putInt("proposals_applied", stats.proposalsApplied)
                 }
             }
             else -> null
@@ -343,28 +437,56 @@ class IndexedFilesProvider : ContentProvider() {
 
         const val METHOD_EXPORT_PEOPLE_SYNC = "export_people_sync"
         const val METHOD_IMPORT_PEOPLE_SYNC = "import_people_sync"
+        const val METHOD_EXPORT_INDEX_SYNC = "export_index_sync"
+        const val METHOD_IMPORT_INDEX_SYNC = "import_index_sync"
+        const val METHOD_GET_COMPUTE_STATUS = "get_compute_status"
+        const val METHOD_EXPORT_RAW_OFFLOAD = "export_raw_for_offload"
+        const val METHOD_ANALYZE_OFFLOAD_BATCH = "analyze_offload_batch"
+        const val METHOD_APPLY_OFFLOAD_RESULT = "apply_offload_result"
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
         const val METHOD_PROPOSE_ACTIONS = "propose_actions"
         const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
+        const val ACTION_NIGHTTIME_SYNC_READY = "com.nessuno6.systemintelligence.ACTION_NIGHTTIME_SYNC_READY"
+        const val ACTION_REQUEST_PEER_OFFLOAD = "com.nessuno6.systemintelligence.ACTION_REQUEST_PEER_OFFLOAD"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
 
-        /**
-         * Notifies Better Ecosystem Services (only if explicitly approved in Privacy) that the
-         * People identity graph changed so it can immediately sync to paired devices.
-         */
-        fun notifyPeopleChanged(context: android.content.Context) {
+        private fun sendBesBroadcastIfApproved(context: android.content.Context, action: String) {
             val appCtx = context.applicationContext
             val prefs = IndexPreferences(appCtx)
             if (prefs.lockExternalAccess) return
             val db = IndexDatabase.getInstance(appCtx)
             if (!db.isClientAllowed(BES_PACKAGE)) return
             runCatching {
-                val intent = android.content.Intent(ACTION_PEOPLE_CHANGED).apply {
+                val intent = android.content.Intent(action).apply {
                     setPackage(BES_PACKAGE)
                 }
                 appCtx.sendBroadcast(intent)
             }
+        }
+
+        /**
+         * Notifies Better Ecosystem Services (only if explicitly approved in Privacy) that the
+         * People identity graph changed so it can immediately sync to paired devices.
+         */
+        fun notifyPeopleChanged(context: android.content.Context) {
+            sendBesBroadcastIfApproved(context, ACTION_PEOPLE_CHANGED)
+        }
+
+        /**
+         * Notifies Better Ecosystem Services that a nighttime indexing run finished (or charging started)
+         * so it can sync scanned data and offer peer compute capacity to unplugged paired devices.
+         */
+        fun notifyNighttimeSyncReady(context: android.content.Context) {
+            sendBesBroadcastIfApproved(context, ACTION_NIGHTTIME_SYNC_READY)
+        }
+
+        /**
+         * Wakes Better Ecosystem Services from an unplugged device during the night window so it can
+         * offload raw un-analyzed items to a charging paired device (Nvidia Pair-style).
+         */
+        fun requestPeerOffload(context: android.content.Context) {
+            sendBesBroadcastIfApproved(context, ACTION_REQUEST_PEER_OFFLOAD)
         }
 
         val ITEM_COLUMNS = arrayOf(

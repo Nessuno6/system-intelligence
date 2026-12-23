@@ -13,6 +13,7 @@ import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -23,6 +24,8 @@ import java.util.concurrent.TimeUnit
 object NighttimeScheduler {
     const val PERIODIC_WORK_NAME = "system_intelligence_nighttime_periodic"
     const val NEXT_NIGHT_WORK_NAME = "system_intelligence_nighttime_next"
+    const val PEER_OFFLOAD_PERIODIC_WORK_NAME = "system_intelligence_peer_offload_periodic"
+    const val PEER_OFFLOAD_NEXT_WORK_NAME = "system_intelligence_peer_offload_next"
     const val MANUAL_WORK_NAME = "system_intelligence_manual_override"
     const val KEY_MANUAL_OVERRIDE = "manual_override"
     const val KEY_ONLY_SOURCE = "only_source"
@@ -130,7 +133,33 @@ object NighttimeScheduler {
             nextNight,
         )
 
-        // 3. Exact alarm wake-up when "Alarms & reminders" permission is granted
+        // 3. Unplugged nighttime peer-offload worker (Nvidia Pair-style: offloads raw data to a charging peer over BES)
+        if (prefs.enablePeerComputeOffload) {
+            val offloadConstraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(true)
+                .build()
+            val offloadPeriodic = PeriodicWorkRequestBuilder<NighttimePeerOffloadWorker>(24, TimeUnit.HOURS)
+                .setConstraints(offloadConstraints)
+                .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                .build()
+            wm.enqueueUniquePeriodicWork(
+                PEER_OFFLOAD_PERIODIC_WORK_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                offloadPeriodic,
+            )
+            val offloadNext = OneTimeWorkRequestBuilder<NighttimePeerOffloadWorker>()
+                .setConstraints(offloadConstraints)
+                .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                .build()
+            wm.enqueueUniqueWork(
+                PEER_OFFLOAD_NEXT_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                offloadNext,
+            )
+        }
+
+        // 4. Exact alarm wake-up when "Alarms & reminders" permission is granted
         scheduleExactNightAlarm(appCtx, forceNextDay = false)
     }
 
