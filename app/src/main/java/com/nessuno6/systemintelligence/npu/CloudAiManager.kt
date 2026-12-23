@@ -15,6 +15,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -96,6 +97,7 @@ data class GeminiModelOption(
     val tier: String,
     val group: String,
     val supportsThinking: Boolean = true,
+    val supportsMinimal: Boolean = false,
     val supportsXHigh: Boolean = false,
     val defaultThinking: ThinkingLevel = ThinkingLevel.MEDIUM,
 )
@@ -227,6 +229,13 @@ class CloudGeminiBroker(private val context: Context) {
     suspend fun testApiKey(apiKey: String, model: String = prefs.geminiModel): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val cleanKey = apiKey.trim()
+                val cleanModel = model.trim()
+                val testThinking = if (supportsMinimalThinking(cleanModel)) {
+                    ThinkingLevel.MINIMAL
+                } else {
+                    ThinkingLevel.LOW
+                }
                 val payload = buildJsonObject {
                     put(
                         "contents",
@@ -243,9 +252,17 @@ class CloudGeminiBroker(private val context: Context) {
                             )
                         },
                     )
-                    put("generationConfig", buildJsonObject { put("maxOutputTokens", 16) })
+                    put(
+                        "generationConfig",
+                        buildGenerationConfig(
+                            model = cleanModel,
+                            thinking = testThinking,
+                            temperature = 0.0,
+                            maxOutputTokens = 1024,
+                        ),
+                    )
                 }
-                val text = executeRawRequest(apiKey.trim(), model.trim(), payload.toString())
+                val text = executeRawRequest(cleanKey, cleanModel, payload.toString())
                 text.ifBlank { "Connected" }
             }
         }
@@ -331,12 +348,45 @@ class CloudGeminiBroker(private val context: Context) {
     ): JsonObject = buildJsonObject {
         put("temperature", temperature)
         if (!responseMimeType.isNullOrBlank()) put("responseMimeType", responseMimeType)
-        if (maxOutputTokens != null && maxOutputTokens > 0) put("maxOutputTokens", maxOutputTokens)
-        val apiThinking = thinking.apiValue
-        val isGemma = model.startsWith("gemma-", ignoreCase = true)
-        if (apiThinking != null && !isGemma) {
+        val thinkingCapable = supportsThinkingConfig(model)
+        if (maxOutputTokens != null && maxOutputTokens > 0) {
+            // maxOutputTokens counts BOTH internal thinking tokens and visible output on Gemini 3/4.
+            // A small cap (e.g. 16 or 280) gets completely consumed by reasoning, leaving empty output.
+            val effectiveMax = if (thinkingCapable) maxOutputTokens.coerceAtLeast(2048) else maxOutputTokens
+            put("maxOutputTokens", effectiveMax)
+        }
+        val effectiveThinking = sanitizeThinkingLevel(model, thinking)
+        val apiThinking = effectiveThinking.apiValue
+        if (apiThinking != null && thinkingCapable) {
             put("thinkingConfig", buildJsonObject { put("thinkingLevel", apiThinking) })
         }
+    }
+
+    private fun supportsThinkingConfig(model: String): Boolean {
+        val m = model.lowercase()
+        if (m.startsWith("gemma-")) return false
+        if (m.startsWith("gemini-1.") || m.startsWith("gemini-2.")) return false
+        return MODEL_CATALOG.firstOrNull { it.id.equals(model, ignoreCase = true) }?.supportsThinking ?: true
+    }
+
+    private fun supportsMinimalThinking(model: String): Boolean {
+        val opt = MODEL_CATALOG.firstOrNull { it.id.equals(model, ignoreCase = true) }
+        if (opt != null) return opt.supportsMinimal
+        val m = model.lowercase()
+        return m.contains("flash-lite") || m.contains("3.6-flash") || m.contains("3-flash")
+    }
+
+    private fun supportsXHighThinking(model: String): Boolean {
+        val opt = MODEL_CATALOG.firstOrNull { it.id.equals(model, ignoreCase = true) }
+        if (opt != null) return opt.supportsXHigh
+        val m = model.lowercase()
+        return m.contains("helium") || m.contains("neon") || m.contains("hydrogen")
+    }
+
+    private fun sanitizeThinkingLevel(model: String, requested: ThinkingLevel): ThinkingLevel = when (requested) {
+        ThinkingLevel.MINIMAL -> if (supportsMinimalThinking(model)) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+        ThinkingLevel.XHIGH -> if (supportsXHighThinking(model)) ThinkingLevel.XHIGH else ThinkingLevel.HIGH
+        else -> requested
     }
 
     private fun executeWithKeyRotation(requestBody: String): Result<String> {
@@ -397,9 +447,24 @@ class CloudGeminiBroker(private val context: Context) {
 
         val root = json.parseToJsonElement(body).jsonObject
         val candidates = root["candidates"]?.jsonArray
-        val firstParts = candidates?.firstOrNull()?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
-        val combinedText = firstParts?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }?.joinToString("\n").orEmpty()
-        if (combinedText.isBlank()) throw IllegalStateException("Gemini returned an empty response")
+        val firstCandidate = candidates?.firstOrNull()?.jsonObject
+        val firstParts = firstCandidate?.get("content")?.jsonObject?.get("parts")?.jsonArray
+        val answerText = firstParts
+            ?.filter { it.jsonObject["thought"]?.jsonPrimitive?.booleanOrNull != true }
+            ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+            ?.joinToString("\n")
+            .orEmpty()
+        val combinedText = answerText.ifBlank {
+            firstParts?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }?.joinToString("\n").orEmpty()
+        }
+        if (combinedText.isBlank()) {
+            val finishReason = firstCandidate?.get("finishReason")?.jsonPrimitive?.contentOrNull
+            val blockReason = root["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitive?.contentOrNull
+            val reason = listOfNotNull(finishReason, blockReason).joinToString(" / ")
+            throw IllegalStateException(
+                if (reason.isNotBlank()) "Gemini returned no text ($reason)" else "Gemini returned an empty response",
+            )
+        }
         return combinedText
     }
 
@@ -439,14 +504,14 @@ class CloudGeminiBroker(private val context: Context) {
         const val DEFAULT_GEMINI_MODEL = "gemini-helium"
 
         val MODEL_CATALOG = listOf(
-            GeminiModelOption("gemini-helium", "Gemini Helium", "Fast", "Gemini 4", supportsThinking = true, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
-            GeminiModelOption("gemini-4-neon", "Gemini 4 Neon", "Balanced", "Gemini 4", supportsThinking = true, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
-            GeminiModelOption("gemini-4-carbon", "Gemini 4 Carbon", "Deep", "Gemini 4", supportsThinking = true, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
-            GeminiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Balanced", "Gemini 4", supportsThinking = true, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
-            GeminiModelOption("gemini-3.8-flash", "Gemini 3.8 Flash", "Light", "Gemini 3", supportsThinking = true, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
-            GeminiModelOption("gemini-3.1-pro-preview", "Gemini 3.1 Pro", "Pro", "Gemini 3", supportsThinking = true, supportsXHigh = false, defaultThinking = ThinkingLevel.HIGH),
-            GeminiModelOption("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "Lite", "Gemini 3", supportsThinking = true, supportsXHigh = false, defaultThinking = ThinkingLevel.LOW),
-            GeminiModelOption("gemma-4-31b-it", "Gemma 4 31B", "Open", "Open", supportsThinking = false, supportsXHigh = false, defaultThinking = ThinkingLevel.AUTO),
+            GeminiModelOption("gemini-helium", "Gemini Helium", "Fast", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
+            GeminiModelOption("gemini-4-neon", "Gemini 4 Neon", "Balanced", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
+            GeminiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Fast", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
+            GeminiModelOption("gemini-4-carbon", "Gemini 4 Carbon", "Deep", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
+            GeminiModelOption("gemini-4-argon", "Gemini 4 Argon", "Efficient", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
+            GeminiModelOption("gemini-3.8-flash", "Gemini 3.8 Flash", "Light", "Gemini 3", supportsThinking = true, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
+            GeminiModelOption("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "Lite", "Gemini 3", supportsThinking = true, supportsMinimal = true, supportsXHigh = false, defaultThinking = ThinkingLevel.MINIMAL),
+            GeminiModelOption("gemma-4-31b-it", "Gemma 4 31B", "Open", "Open", supportsThinking = false, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.AUTO),
         )
 
         val PRESET_MODELS: List<String> = MODEL_CATALOG.map { it.id }

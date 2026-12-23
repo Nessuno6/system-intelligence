@@ -231,7 +231,11 @@ fun CloudApiKeysSheet(
                             }
                             OneUiListRow(
                                 title = entry.label,
-                                value = if (entry.enabled && entry.lastError.isBlank()) "Active" else "Off",
+                                value = when {
+                                    !entry.enabled -> "Off"
+                                    entry.lastError.isNotBlank() -> "Error"
+                                    else -> "Active"
+                                },
                                 summary = summaryText,
                                 showDivider = idx < state.geminiKeys.lastIndex,
                                 onClick = { viewModel.toggleGeminiApiKey(entry.id, !entry.enabled) },
@@ -290,10 +294,15 @@ fun CloudModelSelectorSheet(
         CloudGeminiBroker.MODEL_CATALOG.firstOrNull { it.id == selectedModelId }
     }
     val supportsThinking = catalogOpt?.supportsThinking ?: !selectedModelId.startsWith("gemma-", ignoreCase = true)
+    val supportsMinimal = catalogOpt?.supportsMinimal
+        ?: (selectedModelId.contains("flash-lite", true) || selectedModelId.contains("3.6-flash", true) || selectedModelId.contains("3-flash", true))
     val supportsXHigh = catalogOpt?.supportsXHigh
-        ?: (selectedModelId.contains("helium", true) || selectedModelId.contains("neon", true) || selectedModelId.contains("carbon", true))
-    val thinkingOptions = remember(supportsXHigh) {
-        if (supportsXHigh) ThinkingLevel.entries else ThinkingLevel.entries.filter { it != ThinkingLevel.XHIGH }
+        ?: (selectedModelId.contains("helium", true) || selectedModelId.contains("neon", true) || selectedModelId.contains("hydrogen", true))
+    val thinkingOptions = remember(supportsMinimal, supportsXHigh) {
+        ThinkingLevel.entries.filter { lvl ->
+            (lvl != ThinkingLevel.MINIMAL || supportsMinimal) &&
+                (lvl != ThinkingLevel.XHIGH || supportsXHigh)
+        }
     }
     val currentThinking = state.thinkingLevels[selectedModelId] ?: catalogOpt?.defaultThinking ?: ThinkingLevel.AUTO
 
