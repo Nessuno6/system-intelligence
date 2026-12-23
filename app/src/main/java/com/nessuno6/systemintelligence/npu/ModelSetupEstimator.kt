@@ -57,9 +57,14 @@ object ModelSetupEstimator {
         }
 
         try {
-            val promptStatus = Generation.getClient().checkStatus()
-            if (promptStatus == FeatureStatus.DOWNLOADABLE || promptStatus == FeatureStatus.DOWNLOADING) {
-                promptNeedsDownload = true
+            val client = Generation.getClient()
+            try {
+                val promptStatus = client.checkStatus()
+                if (promptStatus == FeatureStatus.DOWNLOADABLE || promptStatus == FeatureStatus.DOWNLOADING) {
+                    promptNeedsDownload = true
+                }
+            } finally {
+                runCatching { client.close() }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -146,19 +151,23 @@ object ModelSetupEstimator {
 
         try {
             val client = Generation.getClient()
-            val promptStatus = client.checkStatus()
-            if (promptStatus == FeatureStatus.DOWNLOADABLE || promptStatus == FeatureStatus.DOWNLOADING) {
-                onProgress(null, "Downloading File Summaries model...")
-                client.download().collect { ds ->
-                    when (ds) {
-                        is DownloadStatus.DownloadProgress -> {
-                            val p = (ds.totalBytesDownloaded.toFloat() / (GEMINI_NANO_MB * 1024f * 1024f))
-                                .coerceIn(0.02f, 0.99f)
-                            onProgress(p, "Downloading File Summaries model...")
+            try {
+                val promptStatus = client.checkStatus()
+                if (promptStatus == FeatureStatus.DOWNLOADABLE || promptStatus == FeatureStatus.DOWNLOADING) {
+                    onProgress(null, "Downloading File Summaries model...")
+                    client.download().collect { ds ->
+                        when (ds) {
+                            is DownloadStatus.DownloadProgress -> {
+                                val p = (ds.totalBytesDownloaded.toFloat() / (GEMINI_NANO_MB * 1024f * 1024f))
+                                    .coerceIn(0.02f, 0.99f)
+                                onProgress(p, "Downloading File Summaries model...")
+                            }
+                            else -> Unit
                         }
-                        else -> Unit
                     }
                 }
+            } finally {
+                runCatching { client.close() }
             }
         } catch (ce: CancellationException) {
             throw ce

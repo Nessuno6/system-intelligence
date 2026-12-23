@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,14 +74,19 @@ object LocalLlmManager {
         Thread(r, "si-litert-lm").apply { isDaemon = true }
     }
     private val engineDispatcher = engineExecutor.asCoroutineDispatcher()
-    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
 
     private var engine: Engine? = null
     private var loadedPath: String? = null
     private var loadedModelId: String? = null
+    private var idleUnloadJob: Job? = null
+    @Volatile
+    private var activeInferenceCount: Int = 0
     @Volatile
     private var cancelRequested: Boolean = false
+
+    private const val IDLE_UNLOAD_MS = 20_000L
     @Volatile
     private var activeConnection: HttpURLConnection? = null
 
@@ -268,6 +274,8 @@ object LocalLlmManager {
     }
 
     suspend fun unload() {
+        idleUnloadJob?.cancel()
+        idleUnloadJob = null
         withContext(engineDispatcher) {
             mutex.withLock {
                 closeEngineLocked()
@@ -275,44 +283,89 @@ object LocalLlmManager {
         }
     }
 
+    /** Non-blocking unload safe to call from Application.onTrimMemory / onLowMemory. */
+    fun unloadIfIdleAsync() {
+        if (activeInferenceCount > 0) return
+        idleUnloadJob?.cancel()
+        idleUnloadJob = null
+        lifecycleScope.launch {
+            withContext(engineDispatcher) {
+                mutex.withLock {
+                    if (activeInferenceCount == 0) {
+                        closeEngineLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleIdleUnload() {
+        idleUnloadJob?.cancel()
+        idleUnloadJob = lifecycleScope.launch {
+            delay(IDLE_UNLOAD_MS)
+            if (activeInferenceCount == 0) {
+                withContext(engineDispatcher) {
+                    mutex.withLock {
+                        if (activeInferenceCount == 0) {
+                            closeEngineLocked()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Runs a single structured prompt against the active downloaded `.litertlm` model on the
-     * dedicated single-thread LiteRT-LM executor. Falls back from GPU to CPU automatically.
+     * dedicated single-thread LiteRT-LM executor. Falls back from GPU to CPU automatically,
+     * and auto-unloads the model from RAM after [IDLE_UNLOAD_MS] of inactivity so memory is never held idle.
      */
     suspend fun runPrompt(
         context: Context,
         systemInstruction: String,
         prompt: String,
-    ): Result<String> = withContext(engineDispatcher) {
-        mutex.withLock {
-            val appCtx = context.applicationContext
-            val spec = activeDownloadedSpec(appCtx)
-                ?: return@withContext Result.failure(IllegalStateException("No on-device model downloaded in System Intelligence"))
-            val file = modelFile(appCtx, spec)
-            val prefs = IndexPreferences(appCtx)
+    ): Result<String> {
+        idleUnloadJob?.cancel()
+        idleUnloadJob = null
+        activeInferenceCount++
+        return try {
+            withContext(engineDispatcher) {
+                mutex.withLock {
+                    val appCtx = context.applicationContext
+                    val spec = activeDownloadedSpec(appCtx)
+                        ?: return@withContext Result.failure(IllegalStateException("No on-device model downloaded in System Intelligence"))
+                    val file = modelFile(appCtx, spec)
+                    val prefs = IndexPreferences(appCtx)
 
-            val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu)
-                ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
+                    val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu)
+                        ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
 
-            var conv: Conversation? = null
-            try {
-                conv = readyEngine.createConversation(
-                    ConversationConfig(
-                        systemInstruction = Contents.of(systemInstruction.ifBlank { "You are a helpful on-device assistant." }),
-                    ),
-                )
-                val sb = StringBuilder()
-                conv.sendMessageAsync(prompt).collect { chunk ->
-                    sb.append(chunk.toString())
+                    var conv: Conversation? = null
+                    try {
+                        conv = readyEngine.createConversation(
+                            ConversationConfig(
+                                systemInstruction = Contents.of(systemInstruction.ifBlank { "You are a helpful on-device assistant." }),
+                            ),
+                        )
+                        val sb = StringBuilder()
+                        conv.sendMessageAsync(prompt).collect { chunk ->
+                            sb.append(chunk.toString())
+                        }
+                        Result.success(sb.toString().trim())
+                    } catch (ce: CancellationException) {
+                        conv?.cancelProcess()
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    } finally {
+                        runCatching { conv?.close() }
+                    }
                 }
-                Result.success(sb.toString().trim())
-            } catch (ce: CancellationException) {
-                conv?.cancelProcess()
-                throw ce
-            } catch (t: Throwable) {
-                Result.failure(t)
-            } finally {
-                runCatching { conv?.close() }
+            }
+        } finally {
+            activeInferenceCount = (activeInferenceCount - 1).coerceAtLeast(0)
+            if (activeInferenceCount == 0) {
+                scheduleIdleUnload()
             }
         }
     }

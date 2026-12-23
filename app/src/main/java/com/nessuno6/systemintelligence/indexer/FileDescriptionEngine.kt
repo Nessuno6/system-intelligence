@@ -1,21 +1,17 @@
 package com.nessuno6.systemintelligence.indexer
 
-import com.google.mlkit.genai.prompt.Generation
-import com.google.mlkit.genai.prompt.TextPart
-import com.google.mlkit.genai.prompt.generateContentRequest
 import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 /**
  * Generates concise 1-sentence descriptions for indexed files and photos.
- * Uses on-device Gemini Nano (via AICore ML Kit GenAI Prompt API) when content text is available,
+ * Uses on-device Gemini Nano (via [AiCorePromptEngine], which auto-closes when idle) when content text is available,
  * with a fast, informative deterministic fallback so every file always has a useful description.
  */
 object FileDescriptionEngine {
-
-    private val model by lazy { Generation.getClient() }
 
     /**
      * Instant zero-latency description generated from file metadata, folder, and extracted text/OCR.
@@ -91,14 +87,11 @@ object FileDescriptionEngine {
                 if (item.mimeType.isNotBlank()) appendLine("Type: ${item.mimeType}")
                 appendLine("Excerpt: ${item.bodyText.replace(Regex("\\s+"), " ").trim().take(600)}")
             }
-            val raw = model.generateContent(
-                generateContentRequest(TextPart(prompt)) {
-                    temperature = 0.1f
-                    topK = 10
-                    candidateCount = 1
-                    maxOutputTokens = 40
-                },
-            ).candidates.firstOrNull()?.text?.trim().orEmpty()
+            val raw = AiCorePromptEngine.generate(
+                systemInstruction = "",
+                prompt = prompt,
+                maxOutputTokens = 40,
+            ).getOrDefault("")
 
             raw.lineSequence().firstOrNull()?.trim()?.take(180)?.takeIf { it.length >= 10 } ?: fallback
         } catch (ce: CancellationException) {

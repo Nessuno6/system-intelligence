@@ -516,12 +516,14 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
 
             if (q.length >= 2 && prefs.enableNpuEmbeddings && sig.isNotEmpty() && dim > 0) {
                 runCatching {
-                    val ready = queryEngine.acquireReady()
-                    if (ready?.available == true) {
-                        queryEngine.embedQuery(q)?.let { (vec, s) ->
-                            queryVec = vec
-                            sig = s
-                            dim = vec.size
+                    NpuEmbeddingEngine(ctx).use { engine ->
+                        val ready = engine.acquireReady()
+                        if (ready?.available == true) {
+                            engine.embedQuery(q)?.let { (vec, s) ->
+                                queryVec = vec
+                                sig = s
+                                dim = vec.size
+                            }
                         }
                     }
                 }

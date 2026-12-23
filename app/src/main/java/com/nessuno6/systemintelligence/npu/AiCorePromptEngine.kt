@@ -9,6 +9,12 @@ import com.google.mlkit.genai.prompt.ImagePart
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -27,10 +33,33 @@ data class AiCorePromptState(
 object AiCorePromptEngine {
 
     private val mutex = Mutex()
+    private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: GenerativeModel? = null
+    private var idleCloseJob: Job? = null
+    private const val IDLE_CLOSE_MS = 15_000L
 
     private fun getOrCreateClient(): GenerativeModel {
+        idleCloseJob?.cancel()
+        idleCloseJob = null
         return client ?: Generation.getClient().also { client = it }
+    }
+
+    private fun scheduleIdleClose() {
+        idleCloseJob?.cancel()
+        idleCloseJob = idleScope.launch {
+            delay(IDLE_CLOSE_MS)
+            mutex.withLock {
+                closeLocked()
+            }
+        }
+    }
+
+    private fun closeLocked() {
+        val current = client
+        client = null
+        if (current != null) {
+            runCatching { current.close() }
+        }
     }
 
     suspend fun inspectStatus(): AiCorePromptState = mutex.withLock {
@@ -62,6 +91,8 @@ object AiCorePromptEngine {
                 featureStatus = FeatureStatus.UNAVAILABLE,
                 label = "Unavailable",
             )
+        }.also {
+            scheduleIdleClose()
         }
     }
 
@@ -130,6 +161,8 @@ object AiCorePromptEngine {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
+        } finally {
+            scheduleIdleClose()
         }
     }
 
@@ -180,6 +213,8 @@ object AiCorePromptEngine {
                 throw ce
             } catch (t: Throwable) {
                 Result.failure(t)
+            } finally {
+                scheduleIdleClose()
             }
         }
         return if (multimodal.isSuccess) {
@@ -190,10 +225,8 @@ object AiCorePromptEngine {
     }
 
     fun close() {
-        val current = client
-        client = null
-        if (current != null) {
-            runCatching { current.close() }
-        }
+        idleCloseJob?.cancel()
+        idleCloseJob = null
+        closeLocked()
     }
 }
