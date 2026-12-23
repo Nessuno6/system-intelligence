@@ -2,6 +2,7 @@ package com.nessuno6.systemintelligence.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -868,6 +869,56 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         ctx.startActivity(fallback)
+                    }
+                }
+                ProposedActionKind.NOTES_LIST -> {
+                    val leadingBullet = Regex("^[\\-*•☐☑✓✔]+\\s*|^\\[\\s*[xX]?\\s*]\\s*")
+                    val rawLines = action.notes.ifBlank { action.title }
+                        .lineSequence()
+                        .map { it.trim().replace(leadingBullet, "").trim() }
+                        .filter { it.isNotBlank() }
+                        .toList()
+                    val checklistBody = if (rawLines.isNotEmpty()) {
+                        rawLines.joinToString("\n") { "☐ $it" }
+                    } else {
+                        action.title
+                    }
+                    val directNewNote = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        component = ComponentName(
+                            "com.samsung.android.app.notes",
+                            "com.samsung.android.app.notes.nativecomposer.NativeComposerActionNewActivity",
+                        )
+                        putExtra(Intent.EXTRA_SUBJECT, action.title)
+                        putExtra(Intent.EXTRA_TEXT, checklistBody)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val openedDirect = runCatching {
+                        ctx.startActivity(directNewNote)
+                        true
+                    }.getOrDefault(false)
+                    if (!openedDirect) {
+                        val pkgFallback = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            setPackage("com.samsung.android.app.notes")
+                            putExtra(Intent.EXTRA_SUBJECT, action.title)
+                            putExtra(Intent.EXTRA_TEXT, checklistBody)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        val openedPkg = runCatching {
+                            ctx.startActivity(pkgFallback)
+                            true
+                        }.getOrDefault(false)
+                        if (!openedPkg) {
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, action.title)
+                                putExtra(Intent.EXTRA_TEXT, "${action.title}\n\n$checklistBody")
+                            }
+                            ctx.startActivity(
+                                Intent.createChooser(share, "Save list to Notes").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
                     }
                 }
             }

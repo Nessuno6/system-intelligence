@@ -111,10 +111,11 @@ object QwenActionAnalyzer {
         val today = SimpleDateFormat("yyyy-MM-dd (EEEE)", Locale.US).format(Date())
 
         val systemInstruction = """
-            Extract actionable Calendar events and Reminders. Return ONLY valid JSON.
-            Schema: {"proposals":[{"kind":"CALENDAR"|"REMINDER","title":"...","notes":"...","dateTime":"YYYY-MM-DD HH:mm","location":"..."}]}
-            Example input: "Dentist tomorrow 14:30 at Via Roma 5. Remember to buy milk."
-            Example output: {"proposals":[{"kind":"CALENDAR","title":"Dentist","notes":"","dateTime":"2026-12-23 14:30","location":"Via Roma 5"},{"kind":"REMINDER","title":"Buy milk","notes":"","dateTime":"","location":""}]}
+            Extract actionable Calendar events, Reminders, and Samsung Notes Lists (shopping lists, grocery lists, ingredients, packing lists, or to-do checklists). Return ONLY valid JSON.
+            Schema: {"proposals":[{"kind":"CALENDAR"|"REMINDER"|"NOTES_LIST","title":"...","notes":"...","dateTime":"YYYY-MM-DD HH:mm","location":"..."}]}
+            For NOTES_LIST, put the clean list title in "title" and one clean item per line in "notes" (strip chat timestamps and UI noise).
+            Example input: "Da comprare: 3 confezioni tagliatelle, 1 pancetta, 6 salsicce. Dentist tomorrow 14:30 at Via Roma 5."
+            Example output: {"proposals":[{"kind":"NOTES_LIST","title":"Grocery Shopping List","notes":"3 confezioni tagliatelle\n1 pancetta\n6 salsicce","dateTime":"","location":""},{"kind":"CALENDAR","title":"Dentist","notes":"","dateTime":"2026-12-23 14:30","location":"Via Roma 5"}]}
             Skip events already in <calendar>. If nothing is actionable, return {"proposals":[]}.
         """.trimIndent()
 

@@ -83,11 +83,15 @@ data class ClientAppRecord(
 enum class ProposedActionKind(val key: String, val label: String) {
     CALENDAR("CALENDAR", "Calendar"),
     REMINDER("REMINDER", "Reminder"),
+    NOTES_LIST("NOTES_LIST", "Samsung Notes List"),
     ;
 
     companion object {
-        fun fromKey(raw: String?): ProposedActionKind =
-            entries.firstOrNull { it.key.equals(raw, ignoreCase = true) } ?: REMINDER
+        fun fromKey(raw: String?): ProposedActionKind = when (raw?.trim()?.uppercase()) {
+            "CALENDAR", "CALENDAR_EVENT", "EVENT" -> CALENDAR
+            "NOTES_LIST", "SAMSUNG_NOTES_LIST", "SAMSUNG_NOTES", "LIST", "CHECKLIST", "SHOPPING_LIST" -> NOTES_LIST
+            else -> entries.firstOrNull { it.key.equals(raw, ignoreCase = true) } ?: REMINDER
+        }
     }
 }
 

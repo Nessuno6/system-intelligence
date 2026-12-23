@@ -1241,7 +1241,13 @@ private fun ProposalCard(
         }
         if (proposal.notes.isNotBlank()) {
             Spacer(Modifier.height(4.dp))
-            Text(proposal.notes, style = OneUi.type.body, color = c.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(
+                text = proposal.notes,
+                style = OneUi.type.body,
+                color = c.onSurfaceVariant,
+                maxLines = if (proposal.kind == ProposedActionKind.NOTES_LIST) 6 else 3,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         if (proposal.sourceTitle.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
@@ -1256,7 +1262,11 @@ private fun ProposalCard(
             if (proposal.status == ProposalStatus.PENDING) {
                 OneUiTextButton("Dismiss", onClick = onDismiss)
                 OneUiCapsuleButton(
-                    text = if (proposal.kind == ProposedActionKind.CALENDAR) "Add to Calendar" else "Add Reminder",
+                    text = when (proposal.kind) {
+                        ProposedActionKind.CALENDAR -> "Add to Calendar"
+                        ProposedActionKind.NOTES_LIST -> "Save to Samsung Notes"
+                        ProposedActionKind.REMINDER -> "Add Reminder"
+                    },
                     onClick = onApprove,
                 )
             } else {
