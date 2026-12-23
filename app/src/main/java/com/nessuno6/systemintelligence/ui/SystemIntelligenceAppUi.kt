@@ -1399,29 +1399,12 @@ private fun SettingsTab(
         item {
             OneUiSectionLabel("ON-DEVICE MODELS")
             OneUiCardGroup {
-                val aiCore = state.aiCorePrompt
-                OneUiListRow(
-                    title = "On-demand (AICore)",
-                    value = aiCore.label,
-                    showDivider = true,
-                    onClick = if (aiCore.isDownloadable) {
-                        { viewModel.downloadAiCorePromptModel() }
-                    } else {
-                        null
-                    },
-                    trailing = if (aiCore.isDownloadable) {
-                        { OneUiTextButton("Download") { viewModel.downloadAiCorePromptModel() } }
-                    } else {
-                        null
-                    },
-                )
-
                 val llm = state.localLlm
                 val spec = LocalLlmManager.OVERNIGHT_MODEL
                 val downloaded = spec.id in llm.downloadedIds
                 val downloading = llm.downloadingModelId == spec.id
                 OneUiListRow(
-                    title = "Overnight (${spec.name})",
+                    title = spec.name,
                     value = when {
                         downloading -> "${(llm.downloadProgress * 100).toInt()}%"
                         downloaded -> "Ready • ${spec.approxSizeLabel}"
@@ -1447,6 +1430,23 @@ private fun SettingsTab(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
+
+                val aiCore = state.aiCorePrompt
+                OneUiListRow(
+                    title = "Fallback (AICore)",
+                    value = aiCore.label,
+                    showDivider = true,
+                    onClick = if (aiCore.isDownloadable) {
+                        { viewModel.downloadAiCorePromptModel() }
+                    } else {
+                        null
+                    },
+                    trailing = if (aiCore.isDownloadable) {
+                        { OneUiTextButton("Download") { viewModel.downloadAiCorePromptModel() } }
+                    } else {
+                        null
+                    },
+                )
                 ToggleRow(
                     title = "GPU acceleration",
                     summary = null,

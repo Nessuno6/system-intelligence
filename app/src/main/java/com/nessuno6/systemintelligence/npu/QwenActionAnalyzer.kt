@@ -28,10 +28,8 @@ private data class RawProposal(
 
 /**
  * Extracts actionable Calendar events and Reminders from indexed device items.
- * - [ExecutionMode.ON_DEMAND]: uses AICore (Gemini Nano) first for fast NPU execution with zero
- *   extra RAM overhead, falling back to Qwen 3.5 9B if AICore is unavailable.
- * - [ExecutionMode.OVERNIGHT]: uses Qwen 3.5 9B (LiteRT-LM) while charging overnight and unloads
- *   it right after the batch finishes, falling back to AICore if Qwen 3.5 9B is not downloaded.
+ * Prefers the downloaded text LLM (Qwen 3.5 4B via LiteRT-LM) when available and RAM permits,
+ * falling back cleanly to text-only AICore (Gemini Nano) otherwise.
  */
 object QwenActionAnalyzer {
 
@@ -186,7 +184,7 @@ object QwenActionAnalyzer {
                 } else {
                     Result.failure(
                         aiCore.exceptionOrNull()
-                            ?: IllegalStateException("Download Qwen 3.5 9B or enable AICore in Settings"),
+                            ?: IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
                     )
                 }
             }
@@ -202,7 +200,7 @@ object QwenActionAnalyzer {
                     Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
                 } else {
                     Result.failure(
-                        IllegalStateException("Download Qwen 3.5 9B or enable AICore in Settings"),
+                        IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
                     )
                 }
             }

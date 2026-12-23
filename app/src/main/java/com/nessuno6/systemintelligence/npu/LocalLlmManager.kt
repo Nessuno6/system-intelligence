@@ -1,6 +1,9 @@
 package com.nessuno6.systemintelligence.npu
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
@@ -42,7 +45,7 @@ data class LocalLlmSpec(
 }
 
 data class LocalLlmUiState(
-    val selectedModelId: String = "qwen-3.5-9b-int4",
+    val selectedModelId: String = "qwen-3.5-4b-int4",
     val useGpu: Boolean = true,
     val downloadedIds: Set<String> = emptySet(),
     val downloadingModelId: String? = null,
@@ -55,20 +58,25 @@ data class LocalLlmUiState(
  * Application-scoped LiteRT-LM runtime for System Intelligence.
  * Owns a single background thread executor for Engine + Conversation lifecycle,
  * handles in-app `.litertlm` downloads into `filesDir/llm/`, and serves cross-app
- * inference requests from authorized clients such as My Collection.
+ * text-only inference requests (after on-device OCR) from authorized clients such as My Collection.
  */
 object LocalLlmManager {
 
     val OVERNIGHT_MODEL = LocalLlmSpec(
-        id = "qwen-3.5-9b-int4",
-        name = "Qwen 3.5 9B",
-        fileName = "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
-        repo = "litert-community/Qwen3.5-9B",
-        approxSizeLabel = "5.6 GB",
-        minBytes = 4_800_000_000L,
+        id = "qwen-3.5-4b-int4",
+        name = "Qwen 3.5 4B",
+        fileName = "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
+        repo = "litert-community/Qwen3.5-4B",
+        approxSizeLabel = "2.5 GB",
+        minBytes = 2_400_000_000L,
     )
 
     val CATALOG: List<LocalLlmSpec> = listOf(OVERNIGHT_MODEL)
+
+    private val LEGACY_OVERSIZED_FILES = listOf(
+        "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
+        "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm.part",
+    )
 
     private val engineExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "si-litert-lm").apply { isDaemon = true }
@@ -84,9 +92,17 @@ object LocalLlmManager {
     @Volatile
     private var activeInferenceCount: Int = 0
     @Volatile
+    private var lastInferenceFinishedElapsedMs: Long = 0L
+    @Volatile
     private var cancelRequested: Boolean = false
 
-    private const val IDLE_UNLOAD_MS = 20_000L
+    private const val TAG = "LocalLlmManager"
+    private const val IDLE_UNLOAD_MS = 45_000L
+    private const val TRIM_GRACE_MS = 15_000L
+    private const val MAX_NUM_TOKENS = 2048
+    private const val MAX_CACHE_FILE_BYTES = 1_200_000_000L
+    private const val MIN_FREE_RAM_MB = 2_400L
+    private const val LARGE_MODEL_BYTES = 4_000_000_000L
     @Volatile
     private var activeConnection: HttpURLConnection? = null
 
@@ -109,7 +125,27 @@ object LocalLlmManager {
         return f.exists() && f.length() >= spec.minBytes
     }
 
+    /** Removes leftover oversized 9B files that cannot fit on 12 GB devices to reclaim storage. */
+    fun cleanupLegacyOversizedModels(context: Context) {
+        runCatching {
+            val dir = File(context.applicationContext.filesDir, "llm")
+            if (!dir.exists()) return
+            for (name in LEGACY_OVERSIZED_FILES) {
+                val f = File(dir, name)
+                if (f.exists()) {
+                    Log.i(TAG, "Reclaiming ${f.length() / (1024 * 1024)} MB from legacy oversized file $name")
+                    f.delete()
+                }
+            }
+            val prefs = IndexPreferences(context)
+            if (prefs.selectedLocalLlmId == "qwen-3.5-9b-int4") {
+                prefs.selectedLocalLlmId = OVERNIGHT_MODEL.id
+            }
+        }
+    }
+
     fun refreshState(context: Context) {
+        cleanupLegacyOversizedModels(context)
         val prefs = IndexPreferences(context)
         val downloaded = CATALOG.filter { isModelDownloaded(context, it) }.map { it.id }.toSet()
         _state.update {
@@ -284,15 +320,25 @@ object LocalLlmManager {
     }
 
     /** Non-blocking unload safe to call from Application.onTrimMemory / onLowMemory. */
-    fun unloadIfIdleAsync() {
+    fun unloadIfIdleAsync(respectGracePeriod: Boolean = true) {
         if (activeInferenceCount > 0) return
+        if (respectGracePeriod && lastInferenceFinishedElapsedMs > 0L) {
+            val sinceLast = SystemClock.elapsedRealtime() - lastInferenceFinishedElapsedMs
+            if (sinceLast < TRIM_GRACE_MS) {
+                Log.d(TAG, "Skipping trim unload during ${TRIM_GRACE_MS}ms grace window (${sinceLast}ms elapsed)")
+                return
+            }
+        }
         idleUnloadJob?.cancel()
         idleUnloadJob = null
         lifecycleScope.launch {
             withContext(engineDispatcher) {
                 mutex.withLock {
                     if (activeInferenceCount == 0) {
-                        closeEngineLocked()
+                        val sinceLast = SystemClock.elapsedRealtime() - lastInferenceFinishedElapsedMs
+                        if (!respectGracePeriod || lastInferenceFinishedElapsedMs == 0L || sinceLast >= TRIM_GRACE_MS) {
+                            closeEngineLocked()
+                        }
                     }
                 }
             }
@@ -307,6 +353,7 @@ object LocalLlmManager {
                 withContext(engineDispatcher) {
                     mutex.withLock {
                         if (activeInferenceCount == 0) {
+                            Log.i(TAG, "Auto-unloading idle model $loadedModelId after ${IDLE_UNLOAD_MS}ms")
                             closeEngineLocked()
                         }
                     }
@@ -317,8 +364,8 @@ object LocalLlmManager {
 
     /**
      * Runs a single structured prompt against the active downloaded `.litertlm` model on the
-     * dedicated single-thread LiteRT-LM executor. Falls back from GPU to CPU automatically,
-     * and auto-unloads the model from RAM after [IDLE_UNLOAD_MS] of inactivity so memory is never held idle.
+     * dedicated single-thread LiteRT-LM executor, and auto-unloads the model from RAM after
+     * [IDLE_UNLOAD_MS] of inactivity so memory is never held idle.
      */
     suspend fun runPrompt(
         context: Context,
@@ -342,6 +389,7 @@ object LocalLlmManager {
 
                     var conv: Conversation? = null
                     try {
+                        val startMs = SystemClock.elapsedRealtime()
                         conv = readyEngine.createConversation(
                             ConversationConfig(
                                 systemInstruction = Contents.of(systemInstruction.ifBlank { "You are a helpful on-device assistant." }),
@@ -351,11 +399,14 @@ object LocalLlmManager {
                         conv.sendMessageAsync(prompt).collect { chunk ->
                             sb.append(chunk.toString())
                         }
+                        val elapsed = SystemClock.elapsedRealtime() - startMs
+                        Log.i(TAG, "${spec.name} inference finished in ${elapsed}ms (${sb.length} chars)")
                         Result.success(sb.toString().trim())
                     } catch (ce: CancellationException) {
                         conv?.cancelProcess()
                         throw ce
                     } catch (t: Throwable) {
+                        Log.w(TAG, "${spec.name} inference failed: ${t.message}", t)
                         Result.failure(t)
                     } finally {
                         runCatching { conv?.close() }
@@ -363,9 +414,32 @@ object LocalLlmManager {
                 }
             }
         } finally {
+            lastInferenceFinishedElapsedMs = SystemClock.elapsedRealtime()
             activeInferenceCount = (activeInferenceCount - 1).coerceAtLeast(0)
             if (activeInferenceCount == 0) {
                 scheduleIdleUnload()
+            }
+        }
+    }
+
+    private fun memoryInfo(context: Context): ActivityManager.MemoryInfo? {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+        return ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+    }
+
+    private fun availableRamMb(context: Context): Long {
+        val mi = memoryInfo(context) ?: return -1L
+        return mi.availMem / (1024L * 1024L)
+    }
+
+    private fun pruneBloatedCache(context: Context) {
+        runCatching {
+            val cacheDir = context.cacheDir ?: return
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.length() > MAX_CACHE_FILE_BYTES) {
+                    Log.w(TAG, "Deleting bloated LiteRT-LM cache file ${f.name} (${f.length() / (1024 * 1024)} MB)")
+                    f.delete()
+                }
             }
         }
     }
@@ -376,20 +450,48 @@ object LocalLlmManager {
         modelPath: String,
         preferGpu: Boolean,
     ): Engine? {
-        if (engine != null && loadedPath == modelPath) return engine
+        if (engine != null && loadedPath == modelPath) {
+            Log.d(TAG, "Reusing warm engine for ${spec.name}")
+            return engine
+        }
         closeEngineLocked()
+        // Release AICore client before allocating LiteRT-LM weights so both aren't resident together
+        AiCorePromptEngine.closeIfIdleAsync()
+        pruneBloatedCache(context)
 
-        val backends = if (preferGpu) listOf(Backend.GPU(), Backend.CPU()) else listOf(Backend.CPU())
+        val mi = memoryInfo(context)
+        val availBeforeMb = mi?.let { it.availMem / (1024L * 1024L) } ?: -1L
+        if (mi != null && (mi.lowMemory || availBeforeMb in 0 until MIN_FREE_RAM_MB)) {
+            Log.w(TAG, "Skipping ${spec.name} init: low available RAM (${availBeforeMb}MB < ${MIN_FREE_RAM_MB}MB); falling back to AICore")
+            return null
+        }
+        Log.i(TAG, "Initializing ${spec.name} (preferGpu=$preferGpu, maxNumTokens=$MAX_NUM_TOKENS, availRam=${availBeforeMb}MB)")
+
+        // For 9B-class models (>= 4 GB), never silently fall back from GPU to CPU because
+        // CPU Mixed-INT4 decompression spikes RAM far higher than GPU and triggers LMK kills.
+        val isLargeModel = spec.minBytes >= LARGE_MODEL_BYTES
+        val backends = when {
+            preferGpu && isLargeModel -> listOf(Backend.GPU())
+            preferGpu -> listOf(Backend.GPU(), Backend.CPU())
+            else -> listOf(Backend.CPU())
+        }
         for (backend in backends) {
+            val startMs = SystemClock.elapsedRealtime()
             val candidate = runCatching {
                 val cfg = EngineConfig(
                     modelPath = modelPath,
                     backend = backend,
+                    maxNumTokens = MAX_NUM_TOKENS,
                     cacheDir = context.cacheDir.path,
                 )
                 Engine(cfg).also { it.initialize() }
+            }.onFailure { err ->
+                Log.w(TAG, "Engine init failed for ${spec.name} on ${backend.name}: ${err.message}", err)
             }.getOrNull()
             if (candidate != null) {
+                val initMs = SystemClock.elapsedRealtime() - startMs
+                val availAfterMb = availableRamMb(context)
+                Log.i(TAG, "Engine ready for ${spec.name} on ${backend.name} in ${initMs}ms (availRam=${availAfterMb}MB)")
                 engine = candidate
                 loadedPath = modelPath
                 loadedModelId = spec.id
@@ -402,10 +504,12 @@ object LocalLlmManager {
 
     private fun closeEngineLocked() {
         val current = engine
+        val prevId = loadedModelId
         engine = null
         loadedPath = null
         loadedModelId = null
         if (current != null) {
+            Log.i(TAG, "Closing LiteRT-LM engine ($prevId)")
             runCatching { current.close() }
         }
         _state.update { it.copy(loadedModelId = null) }

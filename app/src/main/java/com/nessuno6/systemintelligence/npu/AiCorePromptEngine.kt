@@ -36,6 +36,8 @@ object AiCorePromptEngine {
     private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: GenerativeModel? = null
     private var idleCloseJob: Job? = null
+    @Volatile
+    private var activeCalls: Int = 0
     private const val IDLE_CLOSE_MS = 15_000L
 
     private fun getOrCreateClient(): GenerativeModel {
@@ -48,8 +50,12 @@ object AiCorePromptEngine {
         idleCloseJob?.cancel()
         idleCloseJob = idleScope.launch {
             delay(IDLE_CLOSE_MS)
-            mutex.withLock {
-                closeLocked()
+            if (activeCalls == 0) {
+                mutex.withLock {
+                    if (activeCalls == 0) {
+                        closeLocked()
+                    }
+                }
             }
         }
     }
@@ -124,45 +130,51 @@ object AiCorePromptEngine {
         systemInstruction: String,
         prompt: String,
         maxOutputTokens: Int = 512,
-    ): Result<String> = mutex.withLock {
-        try {
-            val model = getOrCreateClient()
-            val status = model.checkStatus()
-            if (status != FeatureStatus.AVAILABLE) {
-                val msg = when (status) {
-                    FeatureStatus.DOWNLOADABLE -> "AICore model not downloaded yet"
-                    FeatureStatus.DOWNLOADING -> "AICore model is downloading"
-                    else -> "AICore unavailable on this device"
+    ): Result<String> {
+        activeCalls++
+        return try {
+            mutex.withLock {
+                try {
+                    val model = getOrCreateClient()
+                    val status = model.checkStatus()
+                    if (status != FeatureStatus.AVAILABLE) {
+                        val msg = when (status) {
+                            FeatureStatus.DOWNLOADABLE -> "AICore model not downloaded yet"
+                            FeatureStatus.DOWNLOADING -> "AICore model is downloading"
+                            else -> "AICore unavailable on this device"
+                        }
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
+                    val fullPrompt = buildString {
+                        if (systemInstruction.isNotBlank()) {
+                            appendLine(systemInstruction.trim())
+                            appendLine()
+                        }
+                        append(prompt.trim())
+                    }
+                    val response = model.generateContent(
+                        generateContentRequest(TextPart(fullPrompt)) {
+                            temperature = 0.1f
+                            topK = 10
+                            candidateCount = 1
+                            this.maxOutputTokens = maxOutputTokens
+                        },
+                    )
+                    val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
+                    if (text.isBlank()) {
+                        Result.failure(IllegalStateException("AICore returned an empty response"))
+                    } else {
+                        Result.success(text)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-                return Result.failure(IllegalStateException(msg))
             }
-            val fullPrompt = buildString {
-                if (systemInstruction.isNotBlank()) {
-                    appendLine(systemInstruction.trim())
-                    appendLine()
-                }
-                append(prompt.trim())
-            }
-            val response = model.generateContent(
-                generateContentRequest(TextPart(fullPrompt)) {
-                    temperature = 0.1f
-                    topK = 10
-                    candidateCount = 1
-                    this.maxOutputTokens = maxOutputTokens
-                },
-            )
-            val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
-            if (text.isBlank()) {
-                Result.failure(IllegalStateException("AICore returned an empty response"))
-            } else {
-                Result.success(text)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
         } finally {
-            scheduleIdleClose()
+            activeCalls = (activeCalls - 1).coerceAtLeast(0)
+            if (activeCalls == 0) scheduleIdleClose()
         }
     }
 
@@ -176,46 +188,50 @@ object AiCorePromptEngine {
         prompt: String,
         maxOutputTokens: Int = 512,
     ): Result<String> {
-        val multimodal = mutex.withLock {
-            try {
-                val model = getOrCreateClient()
-                val status = model.checkStatus()
-                if (status != FeatureStatus.AVAILABLE) {
-                    val msg = when (status) {
-                        FeatureStatus.DOWNLOADABLE -> "AICore model not downloaded yet"
-                        FeatureStatus.DOWNLOADING -> "AICore model is downloading"
-                        else -> "AICore unavailable on this device"
+        activeCalls++
+        val multimodal = try {
+            mutex.withLock {
+                try {
+                    val model = getOrCreateClient()
+                    val status = model.checkStatus()
+                    if (status != FeatureStatus.AVAILABLE) {
+                        val msg = when (status) {
+                            FeatureStatus.DOWNLOADABLE -> "AICore model not downloaded yet"
+                            FeatureStatus.DOWNLOADING -> "AICore model is downloading"
+                            else -> "AICore unavailable on this device"
+                        }
+                        return@withLock Result.failure(IllegalStateException(msg))
                     }
-                    return@withLock Result.failure(IllegalStateException(msg))
-                }
-                val fullPrompt = buildString {
-                    if (systemInstruction.isNotBlank()) {
-                        appendLine(systemInstruction.trim())
-                        appendLine()
+                    val fullPrompt = buildString {
+                        if (systemInstruction.isNotBlank()) {
+                            appendLine(systemInstruction.trim())
+                            appendLine()
+                        }
+                        append(prompt.trim())
                     }
-                    append(prompt.trim())
+                    val response = model.generateContent(
+                        generateContentRequest(ImagePart(bitmap), TextPart(fullPrompt)) {
+                            temperature = 0.15f
+                            topK = 10
+                            candidateCount = 1
+                            this.maxOutputTokens = maxOutputTokens
+                        },
+                    )
+                    val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
+                    if (text.isBlank()) {
+                        Result.failure(IllegalStateException("AICore multimodal returned empty response"))
+                    } else {
+                        Result.success(text)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-                val response = model.generateContent(
-                    generateContentRequest(ImagePart(bitmap), TextPart(fullPrompt)) {
-                        temperature = 0.15f
-                        topK = 10
-                        candidateCount = 1
-                        this.maxOutputTokens = maxOutputTokens
-                    },
-                )
-                val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
-                if (text.isBlank()) {
-                    Result.failure(IllegalStateException("AICore multimodal returned empty response"))
-                } else {
-                    Result.success(text)
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Result.failure(t)
-            } finally {
-                scheduleIdleClose()
             }
+        } finally {
+            activeCalls = (activeCalls - 1).coerceAtLeast(0)
+            if (activeCalls == 0) scheduleIdleClose()
         }
         return if (multimodal.isSuccess) {
             multimodal
@@ -224,9 +240,20 @@ object AiCorePromptEngine {
         }
     }
 
-    fun close() {
+    fun closeIfIdleAsync() {
+        if (activeCalls > 0) return
         idleCloseJob?.cancel()
         idleCloseJob = null
-        closeLocked()
+        idleScope.launch {
+            mutex.withLock {
+                if (activeCalls == 0) {
+                    closeLocked()
+                }
+            }
+        }
+    }
+
+    fun close() {
+        closeIfIdleAsync()
     }
 }

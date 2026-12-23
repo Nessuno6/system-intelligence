@@ -134,12 +134,17 @@ class IndexedFilesProvider : ContentProvider() {
                     QwenActionAnalyzer.ExecutionMode.ON_DEMAND
                 }
 
-                var bitmap: Bitmap? = null
                 var extractedOcr = ""
+                val hasQwen = LocalLlmManager.activeDownloadedSpec(ctx) != null
                 if (mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
-                    bitmap = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1280)
-                    if (bitmap != null) {
-                        extractedOcr = runBlocking { runOnDeviceOcr(bitmap) }
+                    val ocrBmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1280)
+                    if (ocrBmp != null) {
+                        try {
+                            extractedOcr = runBlocking { runOnDeviceOcr(ocrBmp) }
+                        } finally {
+                            // Free bitmap immediately before loading Qwen 3.5 9B so we hold zero extra RAM
+                            if (!ocrBmp.isRecycled) ocrBmp.recycle()
+                        }
                     }
                 }
                 val enrichedPrompt = if (extractedOcr.isNotBlank()) {
@@ -154,49 +159,62 @@ class IndexedFilesProvider : ContentProvider() {
                     prompt
                 }
 
-                val result = try {
-                    runBlocking {
-                        val hasQwen = LocalLlmManager.activeDownloadedSpec(ctx) != null
-                        val bmp = bitmap
-                        // Prefer Qwen 3.5 9B whenever downloaded (much stronger than AICore Gemini Nano);
-                        // fall back to AICore (multimodal when image is present) if Qwen is not downloaded or fails.
-                        if (hasQwen) {
-                            val qwenRes = QwenActionAnalyzer.runInference(
-                                context = ctx,
-                                systemInstruction = system,
-                                prompt = enrichedPrompt,
-                                mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
-                            )
-                            if (qwenRes.isSuccess) {
+                val result = runBlocking {
+                    // OCR-first text pipeline: always analyze extracted OCR text with the text LLM
+                    // (Qwen 3.5 4B when downloaded, falling back to text-only AICore Gemini Nano).
+                    // Only invoke AICore multimodal image understanding when OCR found no text at all.
+                    if (hasQwen) {
+                        val qwenRes = QwenActionAnalyzer.runInference(
+                            context = ctx,
+                            systemInstruction = system,
+                            prompt = enrichedPrompt,
+                            mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                        )
+                        if (qwenRes.isSuccess) {
+                            qwenRes
+                        } else if (extractedOcr.isBlank() && mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
+                            val fallbackBmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1024)
+                            if (fallbackBmp != null) {
+                                try {
+                                    AiCorePromptEngine.generateWithImage(
+                                        bitmap = fallbackBmp,
+                                        systemInstruction = system,
+                                        prompt = enrichedPrompt,
+                                        maxOutputTokens = 512,
+                                    ).map { it to "Gemini Nano (AICore)" }
+                                } finally {
+                                    if (!fallbackBmp.isRecycled) fallbackBmp.recycle()
+                                }
+                            } else {
                                 qwenRes
-                            } else if (bmp != null) {
-                                AiCorePromptEngine.generateWithImage(
+                            }
+                        } else {
+                            qwenRes
+                        }
+                    } else if (extractedOcr.isBlank() && mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
+                        val bmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1024)
+                        if (bmp != null) {
+                            try {
+                                val multi = AiCorePromptEngine.generateWithImage(
                                     bitmap = bmp,
                                     systemInstruction = system,
                                     prompt = enrichedPrompt,
                                     maxOutputTokens = 512,
-                                ).map { it to "Gemini Nano (AICore)" }
-                            } else {
-                                qwenRes
-                            }
-                        } else if (bmp != null) {
-                            val multi = AiCorePromptEngine.generateWithImage(
-                                bitmap = bmp,
-                                systemInstruction = system,
-                                prompt = enrichedPrompt,
-                                maxOutputTokens = 512,
-                            )
-                            if (multi.isSuccess) {
-                                Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
-                            } else {
-                                QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                                )
+                                if (multi.isSuccess) {
+                                    Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
+                                } else {
+                                    QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                                }
+                            } finally {
+                                if (!bmp.isRecycled) bmp.recycle()
                             }
                         } else {
                             QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
                         }
+                    } else {
+                        QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
                     }
-                } finally {
-                    bitmap?.let { if (!it.isRecycled) it.recycle() }
                 }
                 val pair = result.getOrNull()
                 Bundle().apply {

@@ -15,21 +15,23 @@ class SystemIntelligenceApp : Application() {
         ModelDownloadService.ensureChannels(this)
         NighttimeScheduler.scheduleNighttimeIndexing(this)
         GitHubUpdater.scheduleDailyUpdateCheck(this)
+        LocalLlmManager.cleanupLegacyOversizedModels(this)
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-        ) {
-            LocalLlmManager.unloadIfIdleAsync()
-            AiCorePromptEngine.close()
+        // Do NOT unload on TRIM_MEMORY_UI_HIDDEN (20) or TRIM_MEMORY_RUNNING_LOW (10) while
+        // serving cross-app IPC (e.g. My Collection), otherwise the engine gets torn down
+        // in the gap between Analyze and ProposeActions and reloads 5.6 GB twice.
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
+            AiCorePromptEngine.closeIfIdleAsync()
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        LocalLlmManager.unloadIfIdleAsync()
-        AiCorePromptEngine.close()
+        LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
+        AiCorePromptEngine.closeIfIdleAsync()
     }
 }
