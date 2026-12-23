@@ -98,6 +98,7 @@ object LocalLlmManager {
 
     private const val TAG = "LocalLlmManager"
     private const val IDLE_UNLOAD_MS = 45_000L
+    private const val CHARGING_IDLE_UNLOAD_MS = 120_000L
     private const val TRIM_GRACE_MS = 15_000L
     private const val MAX_NUM_TOKENS = 2048
     private const val MAX_CACHE_FILE_BYTES = 1_200_000_000L
@@ -373,15 +374,16 @@ object LocalLlmManager {
         }
     }
 
-    private fun scheduleIdleUnload() {
+    private fun scheduleIdleUnload(isCharging: Boolean = false) {
         idleUnloadJob?.cancel()
+        val waitMs = if (isCharging) CHARGING_IDLE_UNLOAD_MS else IDLE_UNLOAD_MS
         idleUnloadJob = lifecycleScope.launch {
-            delay(IDLE_UNLOAD_MS)
+            delay(waitMs)
             if (activeInferenceCount == 0) {
                 withContext(engineDispatcher) {
                     mutex.withLock {
                         if (activeInferenceCount == 0) {
-                            Log.i(TAG, "Auto-unloading idle model $loadedModelId after ${IDLE_UNLOAD_MS}ms")
+                            Log.i(TAG, "Auto-unloading idle model $loadedModelId after ${waitMs}ms")
                             closeEngineLocked()
                         }
                     }
@@ -445,7 +447,8 @@ object LocalLlmManager {
             lastInferenceFinishedElapsedMs = SystemClock.elapsedRealtime()
             activeInferenceCount = (activeInferenceCount - 1).coerceAtLeast(0)
             if (activeInferenceCount == 0) {
-                scheduleIdleUnload()
+                val charging = com.nessuno6.systemintelligence.worker.NighttimeScheduler.isCharging(context.applicationContext)
+                scheduleIdleUnload(isCharging = charging)
             }
         }
     }

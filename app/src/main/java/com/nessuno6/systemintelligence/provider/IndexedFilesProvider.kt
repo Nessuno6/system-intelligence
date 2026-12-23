@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import android.util.Base64
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -28,6 +29,7 @@ import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
+import java.io.ByteArrayOutputStream
 
 /**
  * Exported ContentProvider exposing System Intelligence's unified on-device index
@@ -127,6 +129,9 @@ class IndexedFilesProvider : ContentProvider() {
                 val prompt = arg ?: extras?.getString("prompt").orEmpty()
                 val system = extras?.getString("system").orEmpty()
                 val preferOvernight = extras?.getBoolean("prefer_overnight", false) ?: false
+                val preferPeerOffload = extras?.getBoolean("prefer_peer_offload", false) ?: false
+                val allowLocalFallback = extras?.getBoolean("allow_local_fallback", true) ?: true
+                val allowInternetOffload = extras?.getBoolean("allow_internet_offload", true) ?: true
                 val mediaUriStr = extras?.getString("media_uri")?.takeIf { it.isNotBlank() }
                 val mediaKind = extras?.getString("media_kind")?.takeIf { it.isNotBlank() }
                 val mode = if (preferOvernight) {
@@ -143,7 +148,7 @@ class IndexedFilesProvider : ContentProvider() {
                         try {
                             extractedOcr = runBlocking { runOnDeviceOcr(ocrBmp) }
                         } finally {
-                            // Free bitmap immediately before loading Qwen 3.5 9B so we hold zero extra RAM
+                            // Free bitmap immediately before any LLM step so we hold zero extra RAM
                             if (!ocrBmp.isRecycled) ocrBmp.recycle()
                         }
                     }
@@ -158,6 +163,54 @@ class IndexedFilesProvider : ContentProvider() {
                     }
                 } else {
                     prompt
+                }
+
+                // On-demand peer offload path: sends ONLY lightweight OCR text (~1-3 KB) to a
+                // charging paired device via Better Ecosystem Services (Wi-Fi or 5G CloudSync),
+                // or a downscaled JPEG only when OCR found no text at all.
+                if (preferPeerOffload) {
+                    val imageB64 = if (extractedOcr.isBlank() && mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
+                        encodeDownscaledJpegBase64(ctx, Uri.parse(mediaUriStr), maxSide = 1024, quality = 78)
+                    } else {
+                        null
+                    }
+                    val peerBundle = callBesPeerLlm(
+                        ctx = ctx,
+                        system = system,
+                        prompt = enrichedPrompt,
+                        imageJpegB64 = imageB64,
+                        allowInternet = allowInternetOffload,
+                    )
+                    if (peerBundle != null && peerBundle.getBoolean("ok", false)) {
+                        val peerName = peerBundle.getString("peer_name").orEmpty().ifBlank { "Paired device" }
+                        val peerVia = peerBundle.getString("peer_via").orEmpty()
+                        val remoteModel = peerBundle.getString("model_name").orEmpty().ifBlank { "On-device AI" }
+                        val label = "$remoteModel · $peerName"
+                        return Bundle().apply {
+                            putBoolean("ok", true)
+                            putString("reply", peerBundle.getString("reply").orEmpty())
+                            putString("error", "")
+                            putString("model_name", label)
+                            putString("extracted_ocr", extractedOcr)
+                            putBoolean("offloaded", true)
+                            putString("peer_name", peerName)
+                            putString("peer_via", peerVia)
+                        }
+                    }
+                    val noPeer = peerBundle == null || peerBundle.getBoolean("no_peer", false)
+                    val peerErr = peerBundle?.getString("error").orEmpty()
+                        .ifBlank { "No charging paired device connected" }
+                    if (!allowLocalFallback) {
+                        return Bundle().apply {
+                            putBoolean("ok", false)
+                            putBoolean("no_peer", noPeer)
+                            putString("reply", "")
+                            putString("error", peerErr)
+                            putString("model_name", "")
+                            putString("extracted_ocr", extractedOcr)
+                            putBoolean("offloaded", false)
+                        }
+                    }
                 }
 
                 val result = runBlocking {
@@ -224,6 +277,99 @@ class IndexedFilesProvider : ContentProvider() {
                     putString("error", result.exceptionOrNull()?.message.orEmpty())
                     putString("model_name", pair?.second.orEmpty())
                     putString("extracted_ocr", extractedOcr)
+                }
+            }
+            METHOD_PEER_OFFLOAD_STATUS -> {
+                val allowInternet = extras?.getBoolean("allow_internet", true) ?: true
+                val waitMs = extras?.getLong("wait_ms", 0L) ?: 0L
+                val besInstalled = isPackageInstalled(ctx, BES_PACKAGE)
+                val besRes = if (besInstalled) {
+                    runCatching {
+                        val req = Bundle().apply {
+                            putBoolean("allow_internet", allowInternet)
+                            putLong("wait_ms", waitMs)
+                        }
+                        ctx.contentResolver.call(BES_DEVICES_URI, "intel_peer_status", null, req)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                Bundle().apply {
+                    putBoolean("bes_installed", besInstalled)
+                    putBoolean("plugin_installed", besRes?.getBoolean("plugin_installed", false) == true)
+                    putBoolean("paired", besRes?.getBoolean("paired", false) == true)
+                    putBoolean("has_charging_peer", besRes?.getBoolean("has_charging_peer", false) == true)
+                    putString("peer_name", besRes?.getString("peer_name").orEmpty())
+                    putString("peer_via", besRes?.getString("peer_via").orEmpty().ifBlank { "offline" })
+                    putInt("peer_battery", besRes?.getInt("peer_battery", 0) ?: 0)
+                    putBoolean("peer_llm_ready", besRes?.getBoolean("peer_llm_ready", false) == true)
+                    putBoolean("local_charging", NighttimeScheduler.isCharging(ctx))
+                }
+            }
+            METHOD_RUN_PEER_LLM_PROMPT -> {
+                val prompt = arg ?: extras?.getString("prompt").orEmpty()
+                val system = extras?.getString("system").orEmpty()
+                val imageB64 = extras?.getString("image_jpeg_b64")?.takeIf { it.isNotBlank() }
+                val requireCharging = extras?.getBoolean("require_charging", true) ?: true
+                if (requireCharging && !NighttimeScheduler.isCharging(ctx)) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putString("reply", "")
+                        putString("model_name", "")
+                        putString("error", "Not charging")
+                    }
+                } else {
+                    val result = runBlocking {
+                        if (imageB64 != null) {
+                            val bmp = runCatching {
+                                val bytes = Base64.decode(imageB64, Base64.DEFAULT)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            }.getOrNull()
+                            if (bmp != null) {
+                                try {
+                                    val multi = AiCorePromptEngine.generateWithImage(
+                                        bitmap = bmp,
+                                        systemInstruction = system,
+                                        prompt = prompt,
+                                        maxOutputTokens = 512,
+                                    )
+                                    if (multi.isSuccess) {
+                                        Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
+                                    } else {
+                                        QwenActionAnalyzer.runInference(
+                                            context = ctx,
+                                            systemInstruction = system,
+                                            prompt = prompt,
+                                            mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                                        )
+                                    }
+                                } finally {
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                            } else {
+                                QwenActionAnalyzer.runInference(
+                                    context = ctx,
+                                    systemInstruction = system,
+                                    prompt = prompt,
+                                    mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                                )
+                            }
+                        } else {
+                            QwenActionAnalyzer.runInference(
+                                context = ctx,
+                                systemInstruction = system,
+                                prompt = prompt,
+                                mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                            )
+                        }
+                    }
+                    val pair = result.getOrNull()
+                    Bundle().apply {
+                        putBoolean("ok", result.isSuccess)
+                        putString("reply", pair?.first.orEmpty())
+                        putString("model_name", pair?.second.orEmpty())
+                        putString("error", result.exceptionOrNull()?.message.orEmpty())
+                    }
                 }
             }
             METHOD_PROPOSE_ACTIONS -> {
@@ -624,6 +770,51 @@ class IndexedFilesProvider : ContentProvider() {
         else -> "vnd.android.cursor.dir/vnd.$AUTHORITY.items"
     }
 
+    private fun isPackageInstalled(ctx: android.content.Context, pkg: String): Boolean = runCatching {
+        ctx.packageManager.getPackageInfo(pkg, 0)
+        true
+    }.getOrDefault(false)
+
+    private fun encodeDownscaledJpegBase64(
+        ctx: android.content.Context,
+        uri: Uri,
+        maxSide: Int = 1024,
+        quality: Int = 78,
+    ): String? {
+        val bmp = decodeScaledBitmap(ctx, uri, maxSide = maxSide) ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }
+
+    private fun callBesPeerLlm(
+        ctx: android.content.Context,
+        system: String,
+        prompt: String,
+        imageJpegB64: String?,
+        allowInternet: Boolean,
+    ): Bundle? {
+        if (!isPackageInstalled(ctx, BES_PACKAGE)) return null
+        return runCatching {
+            val req = Bundle().apply {
+                putString("system", system)
+                putString("prompt", prompt)
+                putBoolean("allow_internet", allowInternet)
+                putLong("timeout_ms", 70_000L)
+                if (!imageJpegB64.isNullOrBlank()) {
+                    putString("image_jpeg_b64", imageJpegB64)
+                }
+            }
+            ctx.contentResolver.call(BES_DEVICES_URI, "intel_run_llm", prompt, req)
+        }.getOrNull()
+    }
+
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
@@ -650,6 +841,8 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_APPLY_OFFLOAD_RESULT = "apply_offload_result"
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
+        const val METHOD_PEER_OFFLOAD_STATUS = "peer_offload_status"
+        const val METHOD_RUN_PEER_LLM_PROMPT = "run_peer_llm_prompt"
         const val METHOD_PROPOSE_ACTIONS = "propose_actions"
         const val METHOD_MARK_PROPOSAL_COMPLETED = "mark_proposal_completed"
         const val METHOD_AI_CONFIG_STATUS = "ai_config_status"
@@ -659,6 +852,7 @@ class IndexedFilesProvider : ContentProvider() {
         const val ACTION_REQUEST_PEER_OFFLOAD = "com.nessuno6.systemintelligence.ACTION_REQUEST_PEER_OFFLOAD"
         const val ACTION_OPEN_AI_SETTINGS = "com.nessuno6.systemintelligence.ACTION_OPEN_AI_SETTINGS"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
+        private val BES_DEVICES_URI: Uri = Uri.parse("content://com.deangelis.betterecosystemservices.devices")
 
         private fun sendBesBroadcastIfApproved(context: android.content.Context, action: String) {
             val appCtx = context.applicationContext
