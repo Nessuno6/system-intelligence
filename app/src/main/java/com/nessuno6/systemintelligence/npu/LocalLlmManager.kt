@@ -125,20 +125,48 @@ object LocalLlmManager {
         return f.exists() && f.length() >= spec.minBytes
     }
 
-    /** Removes leftover oversized 9B files that cannot fit on 12 GB devices to reclaim storage. */
+    /** Removes any legacy/non-catalog `.litertlm` files and stale compiled caches to reclaim storage. */
     fun cleanupLegacyOversizedModels(context: Context) {
         runCatching {
-            val dir = File(context.applicationContext.filesDir, "llm")
-            if (!dir.exists()) return
-            for (name in LEGACY_OVERSIZED_FILES) {
-                val f = File(dir, name)
-                if (f.exists()) {
-                    Log.i(TAG, "Reclaiming ${f.length() / (1024 * 1024)} MB from legacy oversized file $name")
-                    f.delete()
+            val appCtx = context.applicationContext
+            val allowedNames = CATALOG.map { it.fileName }.toSet()
+            val dir = File(appCtx.filesDir, "llm")
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { f ->
+                    val keep = f.name in allowedNames ||
+                        (_state.value.downloadingModelId != null && f.name.endsWith(".part"))
+                    if (!keep) {
+                        Log.i(TAG, "Deleting legacy model file ${f.name} (${f.length() / (1024 * 1024)} MB)")
+                        f.deleteRecursively()
+                    }
                 }
             }
-            val prefs = IndexPreferences(context)
-            if (prefs.selectedLocalLlmId == "qwen-3.5-9b-int4") {
+            // Also clean stale LiteRT-LM compiled weight / OpenCL shader caches from removed models
+            val hasCurrentModel = CATALOG.any { isModelDownloaded(appCtx, it) }
+            val cacheDir = appCtx.cacheDir
+            if (cacheDir != null && cacheDir.exists()) {
+                cacheDir.listFiles()?.forEach { f ->
+                    val name = f.name
+                    val isOld9bCache = name.contains("9B", ignoreCase = true) ||
+                        name.contains("9b", ignoreCase = true) ||
+                        name.contains("gemma", ignoreCase = true) ||
+                        name.contains("Qwen3-", ignoreCase = true)
+                    val isOrphanedLlmCache = !hasCurrentModel && (
+                        name.contains("litert", ignoreCase = true) ||
+                            name.contains("xnnpack", ignoreCase = true) ||
+                            name.contains("opencl", ignoreCase = true) ||
+                            name.contains("qwen", ignoreCase = true) ||
+                            f.length() > 50_000_000L
+                        )
+                    if (isOld9bCache || isOrphanedLlmCache) {
+                        val sizeMb = f.walkTopDown().filter { it.isFile }.sumOf { it.length() } / (1024 * 1024)
+                        Log.i(TAG, "Deleting stale LiteRT-LM cache ${f.name} (${sizeMb} MB)")
+                        f.deleteRecursively()
+                    }
+                }
+            }
+            val prefs = IndexPreferences(appCtx)
+            if (prefs.selectedLocalLlmId !in CATALOG.map { it.id }) {
                 prefs.selectedLocalLlmId = OVERNIGHT_MODEL.id
             }
         }
