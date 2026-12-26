@@ -297,7 +297,7 @@ fun CloudModelSelectorSheet(
     val supportsMinimal = catalogOpt?.supportsMinimal
         ?: (selectedModelId.contains("flash-lite", true) || selectedModelId.contains("3.6-flash", true) || selectedModelId.contains("3-flash", true))
     val supportsXHigh = catalogOpt?.supportsXHigh
-        ?: (selectedModelId.contains("helium", true) || selectedModelId.contains("neon", true) || selectedModelId.contains("hydrogen", true))
+        ?: (selectedModelId.contains("helium", true) || selectedModelId.contains("neon", true))
     val thinkingOptions = remember(supportsMinimal, supportsXHigh) {
         ThinkingLevel.entries.filter { lvl ->
             (lvl != ThinkingLevel.MINIMAL || supportsMinimal) &&

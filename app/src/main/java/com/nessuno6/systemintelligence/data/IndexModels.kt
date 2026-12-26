@@ -267,12 +267,24 @@ class IndexPreferences(context: Context) {
     // ─── Centralized Cloud AI Models & Privacy Policy (shared with companion apps) ───
 
     var geminiModel: String
-        get() = prefs.getString("gemini_model", com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL)
-            .orEmpty().ifBlank { com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL }
-        set(value) = prefs.edit().putString(
-            "gemini_model",
-            value.trim().ifBlank { com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL },
-        ).apply()
+        get() {
+            val raw = prefs.getString("gemini_model", com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL)
+                .orEmpty().trim()
+            return if (raw.isBlank() || raw.equals("gemini-4-hydrogen", ignoreCase = true)) {
+                com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL
+            } else {
+                raw
+            }
+        }
+        set(value) {
+            val clean = value.trim()
+            val resolved = if (clean.isBlank() || clean.equals("gemini-4-hydrogen", ignoreCase = true)) {
+                com.nessuno6.systemintelligence.npu.CloudGeminiBroker.DEFAULT_GEMINI_MODEL
+            } else {
+                clean
+            }
+            prefs.edit().putString("gemini_model", resolved).apply()
+        }
 
     fun getThinkingLevel(modelId: String): com.nessuno6.systemintelligence.npu.ThinkingLevel {
         val stored = prefs.getString("thinking_level_$modelId", null)

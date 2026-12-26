@@ -380,7 +380,7 @@ class CloudGeminiBroker(private val context: Context) {
         val opt = MODEL_CATALOG.firstOrNull { it.id.equals(model, ignoreCase = true) }
         if (opt != null) return opt.supportsXHigh
         val m = model.lowercase()
-        return m.contains("helium") || m.contains("neon") || m.contains("hydrogen")
+        return m.contains("helium") || m.contains("neon")
     }
 
     private fun sanitizeThinkingLevel(model: String, requested: ThinkingLevel): ThinkingLevel = when (requested) {
@@ -504,9 +504,8 @@ class CloudGeminiBroker(private val context: Context) {
         const val DEFAULT_GEMINI_MODEL = "gemini-helium"
 
         val MODEL_CATALOG = listOf(
-            GeminiModelOption("gemini-helium", "Gemini Helium", "Fast", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
+            GeminiModelOption("gemini-helium", "Gemini Helium", "Base", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
             GeminiModelOption("gemini-4-neon", "Gemini 4 Neon", "Balanced", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
-            GeminiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Fast", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = true, defaultThinking = ThinkingLevel.HIGH),
             GeminiModelOption("gemini-4-carbon", "Gemini 4 Carbon", "Deep", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
             GeminiModelOption("gemini-4-argon", "Gemini 4 Argon", "Efficient", "Gemini 4", supportsThinking = true, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),
             GeminiModelOption("gemini-3.8-flash", "Gemini 3.8 Flash", "Light", "Gemini 3", supportsThinking = true, supportsMinimal = false, supportsXHigh = false, defaultThinking = ThinkingLevel.MEDIUM),

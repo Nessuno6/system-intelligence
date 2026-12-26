@@ -127,6 +127,32 @@ class IndexedFilesProvider : ContentProvider() {
                     putString("backend", if (aiCoreReady) "AICore NPU" else if (prefs.localLlmUseGpu) "GPU" else "CPU")
                 }
             }
+            METHOD_TRANSCRIBE_AUDIO -> {
+                val mediaUriStr = arg ?: extras?.getString("media_uri").orEmpty()
+                if (mediaUriStr.isBlank()) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putString("transcript", "")
+                        putString("language", "")
+                        putString("error", "Missing audio URI")
+                    }
+                } else {
+                    val res = runBlocking {
+                        WhisperOnDeviceTranscriber.transcribeUri(ctx, Uri.parse(mediaUriStr))
+                    }
+                    val value = res.getOrNull()
+                    Bundle().apply {
+                        putBoolean("ok", res.isSuccess && !value?.text.isNullOrBlank())
+                        putString("transcript", value?.text.orEmpty())
+                        putString("language", value?.languageCode.orEmpty())
+                        putString(
+                            "error",
+                            res.exceptionOrNull()?.message
+                                ?: if (value?.text.isNullOrBlank()) "No speech detected in recording" else "",
+                        )
+                    }
+                }
+            }
             METHOD_RUN_LOCAL_LLM -> {
                 val prompt = arg ?: extras?.getString("prompt").orEmpty()
                 val system = extras?.getString("system").orEmpty()
@@ -157,9 +183,34 @@ class IndexedFilesProvider : ContentProvider() {
                     }
                 } else if (mediaUriStr != null && mediaKind.equals("audio", ignoreCase = true)) {
                     extractedTag = "transcript"
-                    extractedOcr = runBlocking {
+                    val whisperRes = runBlocking {
                         WhisperOnDeviceTranscriber.transcribeUri(ctx, Uri.parse(mediaUriStr))
-                            .getOrNull()?.text.orEmpty()
+                    }
+                    if (whisperRes.isFailure) {
+                        val errMsg = whisperRes.exceptionOrNull()?.message ?: "On-device Whisper transcription failed"
+                        if (!prompt.contains("<text>")) {
+                            return Bundle().apply {
+                                putBoolean("ok", false)
+                                putBoolean("no_peer", false)
+                                putString("reply", "")
+                                putString("error", errMsg)
+                                putString("model_name", "")
+                                putString("extracted_ocr", "")
+                                putBoolean("offloaded", false)
+                            }
+                        }
+                    }
+                    extractedOcr = whisperRes.getOrNull()?.text.orEmpty()
+                    if (extractedOcr.isBlank() && !prompt.contains("<text>")) {
+                        return Bundle().apply {
+                            putBoolean("ok", false)
+                            putBoolean("no_peer", false)
+                            putString("reply", "")
+                            putString("error", "No speech detected in voice recording")
+                            putString("model_name", "")
+                            putString("extracted_ocr", "")
+                            putBoolean("offloaded", false)
+                        }
                     }
                 }
                 val enrichedPrompt = if (extractedOcr.isNotBlank()) {
@@ -911,6 +962,7 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_ANALYZE_OFFLOAD_BATCH = "analyze_offload_batch"
         const val METHOD_APPLY_OFFLOAD_RESULT = "apply_offload_result"
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
+        const val METHOD_TRANSCRIBE_AUDIO = "transcribe_audio"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
         const val METHOD_PEER_OFFLOAD_STATUS = "peer_offload_status"
         const val METHOD_RUN_PEER_LLM_PROMPT = "run_peer_llm_prompt"
