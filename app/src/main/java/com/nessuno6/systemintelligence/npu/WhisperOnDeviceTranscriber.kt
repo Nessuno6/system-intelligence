@@ -59,7 +59,11 @@ object WhisperOnDeviceTranscriber {
     private const val TAG = "WhisperTranscriber"
     private const val REPO_BASE = "https://huggingface.co/onnx-community/whisper-base/resolve/main"
 
-    private const val FILE_ENCODER = "encoder_model_int8.onnx"
+    // Note: encoder_model_int8.onnx uses ConvInteger(10) which ONNX Runtime Android ARM64 does
+    // not implement (ORT_NOT_IMPLEMENTED). Standard FP32 encoder_model.onnx (~79 MB) uses standard
+    // Conv and runs natively, paired with decoder_model_int8.onnx (~51 MB, MatMul-only).
+    private const val FILE_ENCODER = "encoder_model.onnx"
+    private const val LEGACY_INT8_ENCODER = "encoder_model_int8.onnx"
     private const val FILE_DECODER = "decoder_model_int8.onnx"
     private const val FILE_VOCAB = "vocab.json"
 
@@ -67,7 +71,7 @@ object WhisperOnDeviceTranscriber {
     private const val URL_DECODER = "$REPO_BASE/onnx/$FILE_DECODER"
     private const val URL_VOCAB = "$REPO_BASE/$FILE_VOCAB"
 
-    private const val MIN_ENCODER_BYTES = 18_000_000L
+    private const val MIN_ENCODER_BYTES = 70_000_000L
     private const val MIN_DECODER_BYTES = 45_000_000L
     private const val MIN_VOCAB_BYTES = 500_000L
 
@@ -90,6 +94,25 @@ object WhisperOnDeviceTranscriber {
     private const val TOKEN_NO_TIMESTAMPS = 50_363L
     private const val TOKEN_SPECIAL_START = 50_257L
     private const val MAX_DECODE_TOKENS = 200
+
+    // Official OpenAI whisper-base generation_config.json token suppression sets
+    private val BEGIN_SUPPRESS_TOKENS = intArrayOf(220, 50_257)
+    private val SUPPRESS_TOKENS = booleanArrayOf().let {
+        val mask = BooleanArray(VOCAB_SIZE)
+        val suppressed = intArrayOf(
+            1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63,
+            90, 91, 92, 93, 359, 503, 522, 542, 873, 893, 902, 918, 922, 931, 1350,
+            1853, 1982, 2460, 2627, 3246, 3253, 3268, 3536, 3846, 3961, 4183, 4667,
+            6585, 6647, 7273, 9061, 9383, 10428, 10929, 11938, 12033, 12331, 12562,
+            13793, 14157, 14635, 15265, 15618, 16553, 16604, 18362, 18956, 20075,
+            21675, 22520, 26130, 26161, 26435, 28279, 29464, 31650, 32302, 32470,
+            36865, 42863, 47425, 49870, 50254,
+        )
+        for (id in suppressed) {
+            if (id in mask.indices) mask[id] = true
+        }
+        mask
+    }
 
     private val mutex = Mutex()
     private val _state = MutableStateFlow(WhisperUiState())
@@ -137,17 +160,20 @@ object WhisperOnDeviceTranscriber {
                 return@withLock Result.success(Unit)
             }
             val dir = modelDir(context)
+            // Remove legacy incompatible INT8 encoder if present from older versions
+            runCatching { File(dir, LEGACY_INT8_ENCODER).takeIf { it.exists() }?.delete() }
             _state.update {
-                it.copy(isDownloading = true, downloadProgress = 0.02f, statusMessage = "Downloading Whisper Base (74 MB)…")
+                it.copy(isDownloading = true, downloadProgress = 0.02f, statusMessage = "Downloading Whisper Base (130 MB)…")
             }
             val files = listOf(
-                Triple(URL_VOCAB, File(dir, FILE_VOCAB), 0.02f to 0.05f),
-                Triple(URL_ENCODER, File(dir, FILE_ENCODER), 0.05f to 0.35f),
-                Triple(URL_DECODER, File(dir, FILE_DECODER), 0.35f to 1.0f),
+                Triple(URL_VOCAB, File(dir, FILE_VOCAB) to MIN_VOCAB_BYTES, 0.02f to 0.05f),
+                Triple(URL_ENCODER, File(dir, FILE_ENCODER) to MIN_ENCODER_BYTES, 0.05f to 0.65f),
+                Triple(URL_DECODER, File(dir, FILE_DECODER) to MIN_DECODER_BYTES, 0.65f to 1.0f),
             )
             runCatching {
-                for ((url, target, range) in files) {
-                    if (target.exists() && target.length() > 100_000L) continue
+                for ((url, targetWithMin, range) in files) {
+                    val (target, minBytes) = targetWithMin
+                    if (target.exists() && target.length() >= minBytes) continue
                     downloadFile(url, target) { frac ->
                         val totalP = range.first + (range.second - range.first) * frac
                         _state.update { it.copy(downloadProgress = totalP.coerceIn(0.02f, 0.99f)) }
@@ -188,9 +214,25 @@ object WhisperOnDeviceTranscriber {
         }
 
         val pcm = runCatching { decodeAudioUriTo16kMono(appCtx, audioUri) }
-            .getOrElse { return@withContext Result.failure(it) }
+            .getOrElse { err ->
+                Log.e(TAG, "Audio decode failed for $audioUri", err)
+                return@withContext Result.failure(err)
+            }
         if (pcm.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("Recorded audio is empty"))
+        }
+        var peakAbs = 0f
+        for (sample in pcm) {
+            val a = kotlin.math.abs(sample)
+            if (a > peakAbs) peakAbs = a
+        }
+        val durationSec = pcm.size.toFloat() / SAMPLE_RATE.toFloat()
+        Log.i(TAG, "Decoded audio: ${pcm.size} samples (${"%.2f".format(durationSec)}s), peak=$peakAbs")
+        if (peakAbs < 0.0025f) {
+            Log.w(TAG, "Audio clip is effectively silent (peak=$peakAbs); skipping Whisper")
+            return@withContext Result.failure(
+                IllegalStateException("Recorded audio is silent — check microphone access"),
+            )
         }
 
         mutex.withLock {
@@ -281,8 +323,11 @@ object WhisperOnDeviceTranscriber {
                 var bestId = TOKEN_EOT.toInt()
                 var bestVal = Float.NEGATIVE_INFINITY
 
-                // Consider normal vocab tokens (< 50257) + EOT (50257); suppress timestamp/control tokens (> 50257)
+                // Apply official Whisper token suppression + begin_suppress_tokens on step 0
+                val suppressStart = step == 0
                 for (id in 0..TOKEN_EOT.toInt()) {
+                    if (SUPPRESS_TOKENS[id]) continue
+                    if (suppressStart && (id == BEGIN_SUPPRESS_TOKENS[0] || id == BEGIN_SUPPRESS_TOKENS[1])) continue
                     val v = logits[id]
                     if (v > bestVal) {
                         bestVal = v
@@ -291,12 +336,23 @@ object WhisperOnDeviceTranscriber {
                 }
                 if (bestId == TOKEN_EOT.toInt()) break
 
-                // Guard against rare decoder repetition loops
-                if (generatedIds.size >= 4 &&
-                    generatedIds[generatedIds.size - 1] == bestId &&
-                    generatedIds[generatedIds.size - 2] == bestId &&
-                    generatedIds[generatedIds.size - 3] == bestId
-                ) {
+                // Guard against 1-gram, 2-gram, and 3-gram decoder repetition loops
+                val n = generatedIds.size
+                val repeat1 = n >= 3 &&
+                    generatedIds[n - 1] == bestId &&
+                    generatedIds[n - 2] == bestId &&
+                    generatedIds[n - 3] == bestId
+                val repeat2 = n >= 5 &&
+                    generatedIds[n - 2] == bestId &&
+                    generatedIds[n - 4] == bestId &&
+                    generatedIds[n - 1] == generatedIds[n - 3]
+                val repeat3 = n >= 7 &&
+                    generatedIds[n - 3] == bestId &&
+                    generatedIds[n - 6] == bestId &&
+                    generatedIds[n - 1] == generatedIds[n - 4] &&
+                    generatedIds[n - 2] == generatedIds[n - 5]
+                if (repeat1 || repeat2 || repeat3) {
+                    Log.w(TAG, "Stopped Whisper repetition loop at step=$step")
                     break
                 }
                 tokens.add(bestId.toLong())
@@ -305,7 +361,9 @@ object WhisperOnDeviceTranscriber {
                 }
             }
 
-            decodeWhisperTokens(generatedIds, vocab) to langCode
+            val decoded = decodeWhisperTokens(generatedIds, vocab)
+            Log.i(TAG, "Whisper chunk decoded (${generatedIds.size} tokens, lang=$langCode): ${decoded.take(80)}")
+            decoded to langCode
         }
     }
 

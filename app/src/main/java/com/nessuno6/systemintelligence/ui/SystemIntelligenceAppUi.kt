@@ -1655,8 +1655,8 @@ private fun SettingsTab(
                                 title = "Whisper Base (Voice · IT/EN)",
                                 value = when {
                                     whisper.isDownloading -> "${(whisper.downloadProgress * 100).toInt()}%"
-                                    whisper.downloaded -> "Ready • 74 MB"
-                                    else -> "74 MB"
+                                    whisper.downloaded -> "Ready • 130 MB"
+                                    else -> "130 MB"
                                 },
                                 summary = "Lightweight on-device transcription before peer offload",
                                 showDivider = true,
