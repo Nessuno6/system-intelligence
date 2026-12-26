@@ -284,12 +284,14 @@ class IndexDatabase private constructor(context: Context) :
             }
             db.insertWithOnConflict("indexed_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             db.delete("indexed_items_fts", "item_id = ?", arrayOf(item.id))
+            val ftsBody = listOf(item.shortDescription, item.bodyText)
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
             val fts = ContentValues().apply {
                 put("item_id", item.id)
                 put("title", item.title)
                 put("subtitle", item.subtitle)
-                put("short_description", item.shortDescription)
-                put("body_text", item.bodyText)
+                put("body_text", ftsBody)
                 put("tags", item.tags)
             }
             db.insert("indexed_items_fts", null, fts)
@@ -1744,89 +1746,96 @@ class IndexDatabase private constructor(context: Context) :
         val cleanPeer = peerName.trim().ifBlank { "Paired device" }
 
         var upserted = 0
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val origId = obj.optString("id").trim()
-            if (origId.isEmpty() || origId.startsWith("peer:")) continue
-            val type = IndexedType.fromKey(obj.optString("type")) ?: IndexedType.FILE
-            val title = obj.optString("title").trim()
-            if (title.isEmpty()) continue
-
-            val embB64 = obj.optString("embedding_b64")
-            val embDim = obj.optInt("embedding_dim", 0)
-            val embVec = if (embB64.isNotBlank() && embDim > 0) {
-                runCatching {
-                    bytesToFloatArray(android.util.Base64.decode(embB64, android.util.Base64.DEFAULT))
-                }.getOrNull()?.takeIf { it.size == embDim }
-            } else {
-                null
-            }
-
-            val rawSub = obj.optString("subtitle").trim()
-            val subtitle = if (rawSub.contains(cleanPeer, ignoreCase = true)) {
-                rawSub
-            } else if (rawSub.isBlank()) {
-                cleanPeer
-            } else {
-                "$cleanPeer • $rawSub"
-            }
-            val rawTags = obj.optString("tags").trim()
-            val deviceTag = "device:$cleanPeer"
-            val tags = if (rawTags.contains(deviceTag, ignoreCase = true)) rawTags else "$rawTags $deviceTag".trim()
-
-            upsertItem(
-                IndexedItem(
-                    id = "peer:$peerTag:$origId",
-                    type = type,
-                    title = title,
-                    subtitle = subtitle,
-                    shortDescription = obj.optString("short_description"),
-                    bodyText = obj.optString("body_text"),
-                    tags = tags,
-                    uri = "",
-                    mimeType = obj.optString("mime_type"),
-                    path = obj.optString("path"),
-                    sizeBytes = obj.optLong("size_bytes", 0L),
-                    timestampMs = obj.optLong("timestamp_ms", 0L),
-                    modifiedMs = obj.optLong("modified_ms", 0L),
-                    indexedAtMs = obj.optLong("indexed_at_ms", System.currentTimeMillis()),
-                    lat = if (obj.has("lat")) obj.optDouble("lat") else null,
-                    lng = if (obj.has("lng")) obj.optDouble("lng") else null,
-                    embedding = embVec,
-                    embeddingDim = if (embVec != null) embDim else 0,
-                    modelSignature = if (embVec != null) obj.optString("model_signature") else "",
-                ),
-            )
-            upserted++
-        }
-
         var proposalsImported = 0
-        val propArr = root.optJSONArray("proposals")
-        if (propArr != null) {
-            for (i in 0 until propArr.length()) {
-                val p = propArr.optJSONObject(i) ?: continue
-                val pTitle = p.optString("title").trim()
-                if (pTitle.length < 3) continue
-                val srcId = p.optString("source_item_id").let { if (it.isBlank()) "" else "peer:$peerTag:$it" }
-                if (hasProposalForSourceAndTitle(srcId, pTitle)) continue
-                insertProposedAction(
-                    ProposedAction(
-                        kind = ProposedActionKind.fromKey(p.optString("kind")),
-                        title = pTitle,
-                        notes = p.optString("notes"),
-                        dateTimeLabel = p.optString("date_time_label"),
-                        startEpochMs = p.optLong("start_epoch_ms", 0L),
-                        endEpochMs = p.optLong("end_epoch_ms", 0L),
-                        location = p.optString("location"),
-                        sourceItemId = srcId,
-                        sourceTitle = p.optString("source_title").ifBlank { cleanPeer },
-                        modelName = p.optString("model_name").ifBlank { "Synced from $cleanPeer" },
-                        status = ProposalStatus.PENDING,
-                        createdAtMs = p.optLong("created_at_ms", System.currentTimeMillis()),
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val origId = obj.optString("id").trim()
+                if (origId.isEmpty() || origId.startsWith("peer:")) continue
+                val type = IndexedType.fromKey(obj.optString("type")) ?: IndexedType.FILE
+                val title = obj.optString("title").trim()
+                if (title.isEmpty()) continue
+
+                val embB64 = obj.optString("embedding_b64")
+                val embDim = obj.optInt("embedding_dim", 0)
+                val embVec = if (embB64.isNotBlank() && embDim > 0) {
+                    runCatching {
+                        bytesToFloatArray(android.util.Base64.decode(embB64, android.util.Base64.DEFAULT))
+                    }.getOrNull()?.takeIf { it.size == embDim }
+                } else {
+                    null
+                }
+
+                val rawSub = obj.optString("subtitle").trim()
+                val subtitle = if (rawSub.contains(cleanPeer, ignoreCase = true)) {
+                    rawSub
+                } else if (rawSub.isBlank()) {
+                    cleanPeer
+                } else {
+                    "$cleanPeer • $rawSub"
+                }
+                val rawTags = obj.optString("tags").trim()
+                val deviceTag = "device:$cleanPeer"
+                val tags = if (rawTags.contains(deviceTag, ignoreCase = true)) rawTags else "$rawTags $deviceTag".trim()
+
+                upsertItem(
+                    IndexedItem(
+                        id = "peer:$peerTag:$origId",
+                        type = type,
+                        title = title,
+                        subtitle = subtitle,
+                        shortDescription = obj.optString("short_description"),
+                        bodyText = obj.optString("body_text"),
+                        tags = tags,
+                        uri = "",
+                        mimeType = obj.optString("mime_type"),
+                        path = obj.optString("path"),
+                        sizeBytes = obj.optLong("size_bytes", 0L),
+                        timestampMs = obj.optLong("timestamp_ms", 0L),
+                        modifiedMs = obj.optLong("modified_ms", 0L),
+                        indexedAtMs = obj.optLong("indexed_at_ms", System.currentTimeMillis()),
+                        lat = if (obj.has("lat")) obj.optDouble("lat") else null,
+                        lng = if (obj.has("lng")) obj.optDouble("lng") else null,
+                        embedding = embVec,
+                        embeddingDim = if (embVec != null) embDim else 0,
+                        modelSignature = if (embVec != null) obj.optString("model_signature") else "",
                     ),
                 )
-                proposalsImported++
+                upserted++
             }
+
+            val propArr = root.optJSONArray("proposals")
+            if (propArr != null) {
+                for (i in 0 until propArr.length()) {
+                    val p = propArr.optJSONObject(i) ?: continue
+                    val pTitle = p.optString("title").trim()
+                    if (pTitle.length < 3) continue
+                    val srcId = p.optString("source_item_id").let { if (it.isBlank()) "" else "peer:$peerTag:$it" }
+                    if (hasProposalForSourceAndTitle(srcId, pTitle)) continue
+                    insertProposedAction(
+                        ProposedAction(
+                            kind = ProposedActionKind.fromKey(p.optString("kind")),
+                            title = pTitle,
+                            notes = p.optString("notes"),
+                            dateTimeLabel = p.optString("date_time_label"),
+                            startEpochMs = p.optLong("start_epoch_ms", 0L),
+                            endEpochMs = p.optLong("end_epoch_ms", 0L),
+                            location = p.optString("location"),
+                            sourceItemId = srcId,
+                            sourceTitle = p.optString("source_title").ifBlank { cleanPeer },
+                            modelName = p.optString("model_name").ifBlank { "Synced from $cleanPeer" },
+                            status = ProposalStatus.PENDING,
+                            createdAtMs = p.optLong("created_at_ms", System.currentTimeMillis()),
+                        ),
+                    )
+                    proposalsImported++
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
 
         return IndexSyncImportResult(
@@ -1836,8 +1845,15 @@ class IndexDatabase private constructor(context: Context) :
         )
     }
 
+    @Synchronized
+    fun checkpointForBackup() {
+        runCatching {
+            writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+        }
+    }
+
     companion object {
-        private const val DB_NAME = "system_intelligence_index.db"
+        const val DB_NAME = "system_intelligence_index.db"
         private const val DB_VERSION = 11
 
         @Volatile
@@ -1847,6 +1863,20 @@ class IndexDatabase private constructor(context: Context) :
             instance ?: synchronized(this) {
                 instance ?: IndexDatabase(context).also { instance = it }
             }
+
+        fun replaceDatabaseFile(context: Context, restoredDbFile: java.io.File) {
+            synchronized(this) {
+                runCatching { instance?.close() }
+                instance = null
+                val appCtx = context.applicationContext
+                val target = appCtx.getDatabasePath(DB_NAME)
+                target.parentFile?.mkdirs()
+                java.io.File("${target.absolutePath}-wal").delete()
+                java.io.File("${target.absolutePath}-shm").delete()
+                java.io.File("${target.absolutePath}-journal").delete()
+                restoredDbFile.copyTo(target, overwrite = true)
+            }
+        }
 
         fun floatArrayToBytes(values: FloatArray): ByteArray {
             val buf = ByteBuffer.allocate(values.size * 4).order(ByteOrder.LITTLE_ENDIAN)

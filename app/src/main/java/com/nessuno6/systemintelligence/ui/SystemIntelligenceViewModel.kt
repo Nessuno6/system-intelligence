@@ -2,6 +2,7 @@ package com.nessuno6.systemintelligence.ui
 
 import android.Manifest
 import android.app.Application
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,6 +14,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.nessuno6.systemintelligence.backup.BackupPassphraseStore
+import com.nessuno6.systemintelligence.backup.CloudBackupStorageBreakdown
+import com.nessuno6.systemintelligence.backup.DriveAuthOutcome
+import com.nessuno6.systemintelligence.backup.EncryptedCloudBackupManager
+import com.nessuno6.systemintelligence.backup.GoogleDriveAppDataClient
 import com.nessuno6.systemintelligence.data.ClientAppRecord
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
@@ -139,6 +145,18 @@ data class MainUiState(
     val allowPhotosFilesInCloud: Boolean = false,
     val redactPiiBeforeCloud: Boolean = true,
     val confirmBeforeCloudSend: Boolean = false,
+    // Encrypted Google Drive Backup (WhatsApp-style appDataFolder)
+    val cloudBackupEnabled: Boolean = false,
+    val cloudBackupSignedIn: Boolean = false,
+    val hasCloudBackupPassphrase: Boolean = false,
+    val cloudBackupLastMs: Long = 0L,
+    val cloudBackupSummary: String = "",
+    val cloudBackupRemoteBytes: Long = 0L,
+    val cloudBackupStorage: CloudBackupStorageBreakdown? = null,
+    val isRunningCloudBackup: Boolean = false,
+    val isRestoringCloudBackup: Boolean = false,
+    val cloudBackupMessage: String = "",
+    val pendingDriveConsent: PendingIntent? = null,
 )
 
 class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
@@ -147,8 +165,17 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     private val db = IndexDatabase.getInstance(ctx)
     private val prefs = IndexPreferences(ctx)
     private val keyStore = EncryptedGeminiKeyStore(ctx)
+    private val backupPassphraseStore = BackupPassphraseStore(ctx)
     private val cloudBroker = CloudGeminiBroker(ctx)
     private val queryEngine = NpuEmbeddingEngine(ctx)
+
+    private var pendingDriveAction: PendingDriveAction? = null
+
+    private sealed class PendingDriveAction {
+        data object SignInOnly : PendingDriveAction()
+        data object BackupNow : PendingDriveAction()
+        data class RestoreNow(val passphrase: String) : PendingDriveAction()
+    }
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -208,6 +235,12 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     allowPhotosFilesInCloud = prefs.allowPhotosFilesInCloud,
                     redactPiiBeforeCloud = prefs.redactPiiBeforeCloud,
                     confirmBeforeCloudSend = prefs.confirmBeforeCloudSend,
+                    cloudBackupEnabled = prefs.cloudBackupEnabled,
+                    cloudBackupSignedIn = prefs.cloudBackupSignedIn,
+                    hasCloudBackupPassphrase = backupPassphraseStore.hasPassphrase(),
+                    cloudBackupLastMs = prefs.cloudBackupLastMs,
+                    cloudBackupSummary = prefs.cloudBackupSummary,
+                    cloudBackupRemoteBytes = prefs.cloudBackupRemoteBytes,
                     estimate = estimate,
                     recentRuns = runs,
                     clientApps = clients,
@@ -1072,6 +1105,206 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                 redactPiiBeforeCloud = prefs.redactPiiBeforeCloud,
                 confirmBeforeCloudSend = prefs.confirmBeforeCloudSend,
             )
+        }
+    }
+
+    // ─── Encrypted Google Drive Backup (WhatsApp-style appDataFolder) ───────────
+
+    fun consumePendingDriveConsent() {
+        _state.update { it.copy(pendingDriveConsent = null) }
+    }
+
+    fun refreshCloudBackupStorageInfo() {
+        viewModelScope.launch {
+            val local = EncryptedCloudBackupManager.inspectLocalStorageBreakdown(ctx)
+            _state.update { it.copy(cloudBackupStorage = local) }
+            if (prefs.cloudBackupSignedIn) {
+                val auth = GoogleDriveAppDataClient.authorize(ctx)
+                if (auth is DriveAuthOutcome.Authorized) {
+                    val remote = GoogleDriveAppDataClient.findLatestBackup(auth.accessToken).getOrNull()
+                    if (remote != null) {
+                        prefs.cloudBackupRemoteFileId = remote.fileId
+                        if (remote.sizeBytes > 0L) prefs.cloudBackupRemoteBytes = remote.sizeBytes
+                        _state.update { it.copy(cloudBackupRemoteBytes = remote.sizeBytes) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun signInGoogleDriveBackup() {
+        authorizeAndRun(PendingDriveAction.SignInOnly)
+    }
+
+    fun disconnectGoogleDriveBackup() {
+        prefs.cloudBackupSignedIn = false
+        prefs.cloudBackupEnabled = false
+        prefs.cloudBackupRemoteFileId = ""
+        EncryptedCloudBackupManager.scheduleNightlyBackup(ctx, false)
+        _state.update {
+            it.copy(
+                cloudBackupSignedIn = false,
+                cloudBackupEnabled = false,
+                cloudBackupMessage = "Disconnected from Google Drive",
+            )
+        }
+    }
+
+    fun setCloudBackupEnabled(enabled: Boolean) {
+        if (enabled && !prefs.cloudBackupSignedIn) {
+            _state.update { it.copy(cloudBackupMessage = "Sign in with Google first") }
+            return
+        }
+        if (enabled && !backupPassphraseStore.hasPassphrase()) {
+            _state.update { it.copy(cloudBackupMessage = "Set an encryption passphrase first") }
+            return
+        }
+        prefs.cloudBackupEnabled = enabled
+        EncryptedCloudBackupManager.scheduleNightlyBackup(ctx, enabled)
+        _state.update {
+            it.copy(
+                cloudBackupEnabled = enabled,
+                cloudBackupMessage = if (enabled) "Auto nightly encrypted backup enabled" else "Auto backup paused",
+            )
+        }
+    }
+
+    fun saveCloudBackupPassphrase(passphrase: String) {
+        val clean = passphrase.trim()
+        if (clean.length < 6) {
+            _state.update { it.copy(cloudBackupMessage = "Passphrase must be at least 6 characters") }
+            return
+        }
+        backupPassphraseStore.savePassphrase(clean)
+        _state.update {
+            it.copy(
+                hasCloudBackupPassphrase = true,
+                cloudBackupMessage = "Encryption passphrase saved in Android Keystore",
+            )
+        }
+    }
+
+    fun triggerCloudBackupNow() {
+        if (_state.value.isRunningCloudBackup) return
+        if (!backupPassphraseStore.hasPassphrase()) {
+            _state.update { it.copy(cloudBackupMessage = "Set an encryption passphrase first") }
+            return
+        }
+        authorizeAndRun(PendingDriveAction.BackupNow)
+    }
+
+    fun triggerCloudRestore(passphrase: String) {
+        if (_state.value.isRestoringCloudBackup) return
+        val clean = passphrase.trim()
+        if (clean.length < 6) {
+            _state.update { it.copy(cloudBackupMessage = "Enter your backup passphrase") }
+            return
+        }
+        authorizeAndRun(PendingDriveAction.RestoreNow(clean))
+    }
+
+    fun onGoogleDriveConsentResult(data: Intent?) {
+        val action = pendingDriveAction
+        pendingDriveAction = null
+        GoogleDriveAppDataClient.parseConsentResult(ctx, data).fold(
+            onSuccess = { token ->
+                _state.update { it.copy(cloudBackupSignedIn = true) }
+                executeDriveActionWithToken(token, action ?: PendingDriveAction.SignInOnly)
+            },
+            onFailure = { err ->
+                _state.update {
+                    it.copy(cloudBackupMessage = "Error: ${err.message ?: "Google Sign-In cancelled"}")
+                }
+            },
+        )
+    }
+
+    private fun authorizeAndRun(action: PendingDriveAction) {
+        viewModelScope.launch {
+            _state.update { it.copy(cloudBackupMessage = "Connecting to Google Drive…") }
+            when (val auth = GoogleDriveAppDataClient.authorize(ctx)) {
+                is DriveAuthOutcome.Authorized -> {
+                    _state.update { it.copy(cloudBackupSignedIn = true) }
+                    executeDriveActionWithToken(auth.accessToken, action)
+                }
+                is DriveAuthOutcome.NeedsConsent -> {
+                    pendingDriveAction = action
+                    _state.update { it.copy(pendingDriveConsent = auth.pendingIntent) }
+                }
+                is DriveAuthOutcome.Error -> {
+                    _state.update { it.copy(cloudBackupMessage = "Error: ${auth.message}") }
+                }
+            }
+        }
+    }
+
+    private fun executeDriveActionWithToken(token: String, action: PendingDriveAction) {
+        viewModelScope.launch {
+            when (action) {
+                is PendingDriveAction.SignInOnly -> {
+                    val existing = GoogleDriveAppDataClient.findLatestBackup(token).getOrNull()
+                    val msg = if (existing != null) {
+                        "Connected · existing encrypted backup found in Google Drive"
+                    } else {
+                        "Connected to Google Drive appData backup folder"
+                    }
+                    _state.update { it.copy(cloudBackupSignedIn = true, cloudBackupMessage = msg) }
+                }
+                is PendingDriveAction.BackupNow -> {
+                    val pass = backupPassphraseStore.loadPassphrase()
+                    if (pass.isNullOrBlank()) {
+                        _state.update { it.copy(cloudBackupMessage = "Set an encryption passphrase first") }
+                        return@launch
+                    }
+                    _state.update { it.copy(isRunningCloudBackup = true, cloudBackupMessage = "Encrypting & uploading…") }
+                    try {
+                        EncryptedCloudBackupManager.runFullBackup(ctx, token, pass).fold(
+                            onSuccess = { res ->
+                                if (!prefs.cloudBackupEnabled) {
+                                    prefs.cloudBackupEnabled = true
+                                    EncryptedCloudBackupManager.scheduleNightlyBackup(ctx, true)
+                                }
+                                _state.update {
+                                    it.copy(
+                                        cloudBackupEnabled = prefs.cloudBackupEnabled,
+                                        cloudBackupSignedIn = true,
+                                        cloudBackupLastMs = res.createdAtMs,
+                                        cloudBackupSummary = prefs.cloudBackupSummary,
+                                        cloudBackupRemoteBytes = res.encryptedBytes,
+                                        cloudBackupMessage = "Backed up ${res.indexedItemsCount} indexed items, ${res.peopleCount} people & ${res.myCollectionItemsCount} collection items (${EncryptedCloudBackupManager.formatBytes(res.encryptedBytes)})",
+                                    )
+                                }
+                                refreshCloudBackupStorageInfo()
+                            },
+                            onFailure = { err ->
+                                _state.update { it.copy(cloudBackupMessage = "Error: ${err.message ?: "Backup failed"}") }
+                            },
+                        )
+                    } finally {
+                        _state.update { it.copy(isRunningCloudBackup = false) }
+                    }
+                }
+                is PendingDriveAction.RestoreNow -> {
+                    _state.update { it.copy(isRestoringCloudBackup = true, cloudBackupMessage = "Downloading & decrypting…") }
+                    try {
+                        EncryptedCloudBackupManager.runFullRestore(ctx, token, action.passphrase).fold(
+                            onSuccess = { res ->
+                                refreshAll()
+                                _state.update {
+                                    it.copy(
+                                        cloudBackupMessage = "Restored index DB, ${res.restoredFaces} avatars, ${res.restoredKeys} keys & ${res.restoredMyCollectionItems} collection items",
+                                    )
+                                }
+                            },
+                            onFailure = { err ->
+                                _state.update { it.copy(cloudBackupMessage = "Error: ${err.message ?: "Restore failed"}") }
+                            },
+                        )
+                    } finally {
+                        _state.update { it.copy(isRestoringCloudBackup = false) }
+                    }
+                }
+            }
         }
     }
 

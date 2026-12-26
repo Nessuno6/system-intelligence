@@ -26,6 +26,7 @@ import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
+import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
@@ -141,6 +142,7 @@ class IndexedFilesProvider : ContentProvider() {
                 }
 
                 var extractedOcr = ""
+                var extractedTag = "ocr"
                 val hasQwen = LocalLlmManager.activeDownloadedSpec(ctx) != null
                 if (mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
                     val ocrBmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1280)
@@ -152,14 +154,20 @@ class IndexedFilesProvider : ContentProvider() {
                             if (!ocrBmp.isRecycled) ocrBmp.recycle()
                         }
                     }
+                } else if (mediaUriStr != null && mediaKind.equals("audio", ignoreCase = true)) {
+                    extractedTag = "transcript"
+                    extractedOcr = runBlocking {
+                        WhisperOnDeviceTranscriber.transcribeUri(ctx, Uri.parse(mediaUriStr))
+                            .getOrNull()?.text.orEmpty()
+                    }
                 }
                 val enrichedPrompt = if (extractedOcr.isNotBlank()) {
                     buildString {
                         appendLine(prompt.trim())
                         appendLine()
-                        appendLine("<ocr>")
+                        appendLine("<$extractedTag>")
                         appendLine(extractedOcr.take(3500))
-                        appendLine("</ocr>")
+                        appendLine("</$extractedTag>")
                     }
                 } else {
                     prompt
@@ -518,6 +526,10 @@ class IndexedFilesProvider : ContentProvider() {
                     putBoolean("allow_photos_files_cloud", prefs.allowPhotosFilesInCloud)
                     putBoolean("redact_pii", prefs.redactPiiBeforeCloud)
                     putBoolean("confirm_before_send", prefs.confirmBeforeCloudSend)
+                    putBoolean("cloud_backup_enabled", prefs.cloudBackupEnabled)
+                    putBoolean("cloud_backup_signed_in", prefs.cloudBackupSignedIn)
+                    putLong("cloud_backup_last_ms", prefs.cloudBackupLastMs)
+                    putString("cloud_backup_summary", prefs.cloudBackupSummary)
                     putBoolean("local_llm_ready", aiCoreReady || activeLocal != null)
                     putString(
                         "local_llm_name",

@@ -28,6 +28,9 @@ class NighttimeIndexWorker(
                 NighttimeScheduler.scheduleNighttimeIndexing(applicationContext)
                 return Result.success()
             }
+            if (NighttimeScheduler.isDeviceInUse(applicationContext)) {
+                return Result.retry()
+            }
         }
 
         val currentCoroutine = coroutineContext
@@ -46,12 +49,16 @@ class NighttimeIndexWorker(
                 if (!currentCoroutine.isActive || isStopped) return@runFullIndex false
                 if (isManual) return@runFullIndex true
                 NighttimeScheduler.isCharging(applicationContext) &&
-                    NighttimeScheduler.isCurrentlyNightWindow(prefs)
+                    NighttimeScheduler.isCurrentlyNightWindow(prefs) &&
+                    !NighttimeScheduler.isDeviceInUse(applicationContext)
             },
         )
 
-        // During nighttime charging, run the smartest overnight model (Qwen 3.5 9B, or AICore fallback)
-        if (!isManual && NighttimeScheduler.isCharging(applicationContext)) {
+        // During nighttime charging while idle (screen off), run the overnight model (Qwen / AICore fallback)
+        if (!isManual &&
+            NighttimeScheduler.isCharging(applicationContext) &&
+            !NighttimeScheduler.isDeviceInUse(applicationContext)
+        ) {
             runCatching {
                 com.nessuno6.systemintelligence.npu.QwenActionAnalyzer.analyzeRecentItems(
                     context = applicationContext,
@@ -62,7 +69,7 @@ class NighttimeIndexWorker(
         }
 
         // Sync freshly scanned/analyzed data & advertise charging compute capacity via Better Ecosystem Services
-        if (prefs.enableNighttimeBesSync) {
+        if (prefs.enableNighttimeBesSync && (isManual || !NighttimeScheduler.isDeviceInUse(applicationContext))) {
             com.nessuno6.systemintelligence.provider.IndexedFilesProvider.notifyNighttimeSyncReady(applicationContext)
         }
 

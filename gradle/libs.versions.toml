@@ -22,6 +22,7 @@ mlkitGenAiEmbedding = "1.0.0-alpha2"
 mlkitGenAiPrompt = "1.0.0"
 mlkitTextRecognition = "16.0.1"
 onnxruntime = "1.22.0"
+playServicesAuth = "21.3.0"
 workManager = "2.10.1"
 
 [libraries]
@@ -50,6 +51,7 @@ mlkit-genai-embedding = { module = "com.google.mlkit:genai-embedding", version.r
 mlkit-genai-prompt = { module = "com.google.mlkit:genai-prompt", version.ref = "mlkitGenAiPrompt" }
 mlkit-text-recognition = { module = "com.google.mlkit:text-recognition", version.ref = "mlkitTextRecognition" }
 onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
+play-services-auth = { module = "com.google.android.gms:play-services-auth", version.ref = "playServicesAuth" }
 junit = { module = "junit:junit", version.ref = "junit" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
 

@@ -24,6 +24,7 @@ class NighttimeAlarmReceiver : BroadcastReceiver() {
             if (NighttimeScheduler.isCharging(appCtx)) {
                 val constraints = Constraints.Builder()
                     .setRequiresCharging(true)
+                    .setRequiresDeviceIdle(true)
                     .build()
                 val req = OneTimeWorkRequestBuilder<NighttimeIndexWorker>()
                     .setConstraints(constraints)
@@ -37,6 +38,7 @@ class NighttimeAlarmReceiver : BroadcastReceiver() {
                 val constraints = Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .setRequiresBatteryNotLow(true)
+                    .setRequiresDeviceIdle(true)
                     .build()
                 val req = OneTimeWorkRequestBuilder<NighttimePeerOffloadWorker>()
                     .setConstraints(constraints)

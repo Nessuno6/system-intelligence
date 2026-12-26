@@ -24,6 +24,9 @@ class NighttimePeerOffloadWorker(
         if (!NighttimeScheduler.isCurrentlyNightWindow(prefs)) {
             return Result.success()
         }
+        if (NighttimeScheduler.isDeviceInUse(applicationContext)) {
+            return Result.retry()
+        }
 
         val charging = NighttimeScheduler.isCharging(applicationContext)
         if (charging) {

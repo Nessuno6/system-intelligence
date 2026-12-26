@@ -1,5 +1,6 @@
 package com.nessuno6.systemintelligence
 
+import com.nessuno6.systemintelligence.backup.EncryptedBackupCodec
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.indexer.DeviceInventory
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
@@ -116,5 +117,28 @@ class SystemIntelligenceUnitTest {
         // (3, 4) normalized -> (0.6, 0.8)
         assertEquals(0.6f, merged[0], 1e-5f)
         assertEquals(0.8f, merged[1], 1e-5f)
+    }
+
+    @Test
+    fun encryptedCloudBackupCodecRoundTripsAndRejectsWrongPassphrase() {
+        val tempDir = java.nio.file.Files.createTempDirectory("si_backup_test").toFile()
+        try {
+            val plainIn = java.io.File(tempDir, "in.bin")
+            val encFile = java.io.File(tempDir, "vault.sibak")
+            val plainOut = java.io.File(tempDir, "out.bin")
+            val payload = ByteArray(16_384) { i -> ((i * 17 + 3) and 0xFF).toByte() }
+            plainIn.writeBytes(payload)
+
+            EncryptedBackupCodec.encryptFile(plainIn, encFile, "my-secret-passphrase")
+            EncryptedBackupCodec.decryptFile(encFile, plainOut, "my-secret-passphrase")
+            assertArrayEquals(payload, plainOut.readBytes())
+
+            val wrong = runCatching {
+                EncryptedBackupCodec.decryptFile(encFile, java.io.File(tempDir, "bad.bin"), "wrong-passphrase")
+            }
+            assertTrue(wrong.isFailure)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

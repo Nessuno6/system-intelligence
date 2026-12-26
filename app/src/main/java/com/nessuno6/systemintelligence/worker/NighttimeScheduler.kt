@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.work.Constraints
 import androidx.work.Data
@@ -55,6 +56,12 @@ object NighttimeScheduler {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         return status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    /** True whenever the screen is awake / the user is actively using the device. */
+    fun isDeviceInUse(context: Context): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isInteractive
     }
 
     /**
@@ -138,6 +145,7 @@ object NighttimeScheduler {
             val offloadConstraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .setRequiresBatteryNotLow(true)
+                .setRequiresDeviceIdle(true)
                 .build()
             val offloadPeriodic = PeriodicWorkRequestBuilder<NighttimePeerOffloadWorker>(24, TimeUnit.HOURS)
                 .setConstraints(offloadConstraints)

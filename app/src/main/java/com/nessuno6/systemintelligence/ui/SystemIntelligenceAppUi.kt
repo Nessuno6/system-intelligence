@@ -7,7 +7,9 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.core.graphics.drawable.toBitmap
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -48,15 +50,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NightsStay
@@ -80,8 +86,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -107,6 +115,7 @@ import com.nessuno6.systemintelligence.data.ProposedAction
 import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
+import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
 import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiAction
 import com.nessuno6.systemintelligence.oneui.OneUiBottomEdgeVeil
@@ -135,6 +144,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private enum class SiSettingsSubMenu(val title: String) {
+    NONE("Settings"),
+    AI_MODELS("AI & models"),
+    CLOUD_BACKUP("Cloud backup"),
+    SCHEDULE("Nighttime schedule"),
+    SECURITY("Security & privacy"),
+    ABOUT("About & updates"),
+}
+
 @Composable
 fun SystemIntelligenceRoot(
     viewModel: SystemIntelligenceViewModel,
@@ -143,18 +161,55 @@ fun SystemIntelligenceRoot(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var settingsSubMenu by rememberSaveable { mutableStateOf(SiSettingsSubMenu.NONE) }
     var showDeveloperOptions by rememberSaveable { mutableStateOf(false) }
     var showApiKeysSheet by rememberSaveable { mutableStateOf(false) }
     var showCloudModelSheet by rememberSaveable { mutableStateOf(false) }
     var showAiPrivacySheet by rememberSaveable { mutableStateOf(false) }
 
+    BackHandler(enabled = selectedTab == 5 && settingsSubMenu != SiSettingsSubMenu.NONE) {
+        settingsSubMenu = SiSettingsSubMenu.NONE
+    }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.onGoogleDriveConsentResult(result.data)
+    }
+
+    LaunchedEffect(state.pendingDriveConsent) {
+        val pending = state.pendingDriveConsent ?: return@LaunchedEffect
+        viewModel.consumePendingDriveConsent()
+        runCatching {
+            driveConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+        }
+    }
+
+    LaunchedEffect(settingsSubMenu) {
+        if (settingsSubMenu == SiSettingsSubMenu.CLOUD_BACKUP) {
+            viewModel.refreshCloudBackupStorageInfo()
+        }
+    }
+
     LaunchedEffect(initialOpenSection) {
         if (initialOpenSection != null) {
             selectedTab = 5 // Settings tab
             when (initialOpenSection) {
-                "keys" -> showApiKeysSheet = true
-                "models" -> showCloudModelSheet = true
-                "privacy" -> showAiPrivacySheet = true
+                "keys" -> {
+                    settingsSubMenu = SiSettingsSubMenu.AI_MODELS
+                    showApiKeysSheet = true
+                }
+                "models" -> {
+                    settingsSubMenu = SiSettingsSubMenu.AI_MODELS
+                    showCloudModelSheet = true
+                }
+                "privacy" -> {
+                    settingsSubMenu = SiSettingsSubMenu.AI_MODELS
+                    showAiPrivacySheet = true
+                }
+                "backup" -> {
+                    settingsSubMenu = SiSettingsSubMenu.CLOUD_BACKUP
+                }
             }
             onConsumeInitialSection()
         }
@@ -210,6 +265,8 @@ fun SystemIntelligenceRoot(
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     TabContent(
                         selectedTab = selectedTab,
+                        settingsSubMenu = settingsSubMenu,
+                        onSetSettingsSubMenu = { settingsSubMenu = it },
                         state = state,
                         viewModel = viewModel,
                         hasFloatingBottomBar = false,
@@ -227,6 +284,8 @@ fun SystemIntelligenceRoot(
             Box(Modifier.fillMaxSize()) {
                 TabContent(
                     selectedTab = selectedTab,
+                    settingsSubMenu = settingsSubMenu,
+                    onSetSettingsSubMenu = { settingsSubMenu = it },
                     state = state,
                     viewModel = viewModel,
                     hazeState = hazeState,
@@ -348,6 +407,8 @@ private fun OneUiSideRail(
 @Composable
 private fun TabContent(
     selectedTab: Int,
+    settingsSubMenu: SiSettingsSubMenu,
+    onSetSettingsSubMenu: (SiSettingsSubMenu) -> Unit,
     state: MainUiState,
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState = remember { HazeState() },
@@ -371,6 +432,8 @@ private fun TabContent(
         4 -> PrivacyTab(state, viewModel, hazeState, spacerBar)
         else -> SettingsTab(
             state = state,
+            subMenu = settingsSubMenu,
+            onSelectSubMenu = onSetSettingsSubMenu,
             viewModel = viewModel,
             hazeState = hazeState,
             bottomBar = spacerBar,
@@ -1350,6 +1413,8 @@ private fun PrivacyTab(
 @Composable
 private fun SettingsTab(
     state: MainUiState,
+    subMenu: SiSettingsSubMenu,
+    onSelectSubMenu: (SiSettingsSubMenu) -> Unit,
     viewModel: SystemIntelligenceViewModel,
     hazeState: HazeState,
     bottomBar: (@Composable (Modifier) -> Unit)?,
@@ -1372,199 +1437,416 @@ private fun SettingsTab(
     } else {
         modelDisplay
     }
+    val backupStatusShort = when {
+        state.isRunningCloudBackup -> "Backing up…"
+        state.isRestoringCloudBackup -> "Restoring…"
+        state.cloudBackupRemoteBytes > 0L -> com.nessuno6.systemintelligence.backup.EncryptedCloudBackupManager.formatBytes(state.cloudBackupRemoteBytes)
+        state.cloudBackupSignedIn -> "Connected"
+        else -> "Not set up"
+    }
 
-    OneUiHeroScaffold(
-        title = "Settings",
-        subtitle = "Version ${BuildConfig.VERSION_NAME}",
-        actions = emptyList(),
-        upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
-        hazeState = hazeState,
-        bottomBar = bottomBar,
+    if (subMenu == SiSettingsSubMenu.NONE) {
+        OneUiHeroScaffold(
+            title = "Settings",
+            subtitle = "Version ${BuildConfig.VERSION_NAME}",
+            actions = emptyList(),
+            upIcon = rememberVectorPainter(Icons.Rounded.KeyboardArrowUp), // ONEUI-FALLBACK
+            hazeState = hazeState,
+            bottomBar = bottomBar,
+        ) {
+            item {
+                OneUiCardGroup {
+                    OneUiListRow(
+                        title = "AI & models",
+                        summary = "$modelDisplay · $keysValue · On-device LLM",
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.AutoAwesome), // ONEUI-FALLBACK
+                        showDivider = true,
+                        onClick = { onSelectSubMenu(SiSettingsSubMenu.AI_MODELS) },
+                    )
+                    OneUiListRow(
+                        title = "Cloud backup",
+                        summary = "Google Drive · $backupStatusShort",
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.CloudDone), // ONEUI-FALLBACK
+                        showDivider = true,
+                        onClick = { onSelectSubMenu(SiSettingsSubMenu.CLOUD_BACKUP) },
+                    )
+                    OneUiListRow(
+                        title = "Nighttime schedule",
+                        summary = "Index while charging · ${NighttimeScheduler.formatWindow(state.nightStartHour, state.nightEndHour)}",
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.NightsStay), // ONEUI-FALLBACK
+                        showDivider = false,
+                        onClick = { onSelectSubMenu(SiSettingsSubMenu.SCHEDULE) },
+                    )
+                }
+            }
+            item {
+                OneUiCardGroup {
+                    OneUiListRow(
+                        title = "Security & privacy",
+                        summary = buildString {
+                            append(if (state.appLockEnabled) "App Lock on" else "App Lock off")
+                            append(" · ")
+                            append(if (state.screenPrivacyLock) "Screenshots blocked" else "Screenshots allowed")
+                        },
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.Security), // ONEUI-FALLBACK
+                        showDivider = true,
+                        onClick = { onSelectSubMenu(SiSettingsSubMenu.SECURITY) },
+                    )
+                    OneUiListRow(
+                        title = "About & updates",
+                        summary = state.updateCheckMessage.ifBlank { "Version ${BuildConfig.VERSION_NAME} · Developer options" },
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.Info), // ONEUI-FALLBACK
+                        showDivider = false,
+                        onClick = { onSelectSubMenu(SiSettingsSubMenu.ABOUT) },
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    // Sub-menu page with clean top-left Back button + compact One UI title
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.background),
     ) {
-        item {
-            OneUiSectionLabel("CLOUD AI & MODELS")
-            OneUiCardGroup {
-                OneUiListRow(
-                    title = "Gemini API keys",
-                    value = keysValue,
-                    showDivider = true,
-                    onClick = onOpenApiKeys,
-                )
-                OneUiListRow(
-                    title = "Model & thinking",
-                    value = modelValue,
-                    showDivider = true,
-                    onClick = onOpenCloudModels,
-                )
-                OneUiListRow(
-                    title = "AI privacy & API scope",
-                    value = state.aiPrivacyMode.label,
-                    summary = if (!state.allowCalendarInCloud) "Calendar stays strictly on-device" else "Scoped calendar matching active",
-                    showDivider = false,
-                    onClick = onOpenAiPrivacy,
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .recoilClickable(RecoilKind.Button, CircleShape) {
+                        onSelectSubMenu(SiSettingsSubMenu.NONE)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack, // ONEUI-FALLBACK
+                    contentDescription = "Back",
+                    tint = c.onSurface,
+                    modifier = Modifier.size(22.dp),
                 )
             }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = subMenu.title,
+                style = OneUi.type.toolbarTitle,
+                color = c.onSurface,
+            )
         }
 
-        item {
-            OneUiSectionLabel("ON-DEVICE MODELS")
-            OneUiCardGroup {
-                val llm = state.localLlm
-                val spec = LocalLlmManager.OVERNIGHT_MODEL
-                val downloaded = spec.id in llm.downloadedIds
-                val downloading = llm.downloadingModelId == spec.id
-                OneUiListRow(
-                    title = spec.name,
-                    value = when {
-                        downloading -> "${(llm.downloadProgress * 100).toInt()}%"
-                        downloaded -> "Ready • ${spec.approxSizeLabel}"
-                        else -> spec.approxSizeLabel
-                    },
-                    showDivider = true,
-                    onClick = {
-                        if (!downloaded && !downloading) viewModel.downloadLocalLlm(spec)
-                    },
-                    trailing = {
-                        when {
-                            downloading -> OneUiTextButton("Cancel") { viewModel.cancelLocalLlmDownload() }
-                            downloaded -> OneUiTextButton("Remove") { viewModel.deleteLocalLlm(spec) }
-                            else -> OneUiTextButton("Download") { viewModel.downloadLocalLlm(spec) }
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .hazeSource(hazeState),
+            contentPadding = PaddingValues(
+                start = OneUiDimens.PageMargin,
+                end = OneUiDimens.PageMargin,
+                top = 4.dp,
+                bottom = navBottom + (if (bottomBar != null) OneUiDimens.BottomNavHeight + 28.dp else 24.dp),
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (subMenu) {
+                SiSettingsSubMenu.NONE -> Unit
+
+                SiSettingsSubMenu.AI_MODELS -> {
+                    item {
+                        OneUiSectionLabel("CLOUD AI")
+                        OneUiCardGroup {
+                            OneUiListRow(
+                                title = "Gemini API keys",
+                                value = keysValue,
+                                showDivider = true,
+                                onClick = onOpenApiKeys,
+                            )
+                            OneUiListRow(
+                                title = "Model & thinking",
+                                value = modelValue,
+                                showDivider = true,
+                                onClick = onOpenCloudModels,
+                            )
+                            OneUiListRow(
+                                title = "AI privacy & API scope",
+                                value = state.aiPrivacyMode.label,
+                                summary = if (!state.allowCalendarInCloud) "Calendar stays strictly on-device" else "Scoped calendar matching active",
+                                showDivider = false,
+                                onClick = onOpenAiPrivacy,
+                            )
                         }
-                    },
-                )
-                if (downloading) {
-                    OneUiProgressBarSection(
-                        progress = llm.downloadProgress,
-                        leftLabel = "Downloading ${spec.name}",
-                        rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                    )
-                }
-
-                val aiCore = state.aiCorePrompt
-                OneUiListRow(
-                    title = "Fallback (AICore)",
-                    value = aiCore.label,
-                    showDivider = true,
-                    onClick = if (aiCore.isDownloadable) {
-                        { viewModel.downloadAiCorePromptModel() }
-                    } else {
-                        null
-                    },
-                    trailing = if (aiCore.isDownloadable) {
-                        { OneUiTextButton("Download") { viewModel.downloadAiCorePromptModel() } }
-                    } else {
-                        null
-                    },
-                )
-                ToggleRow(
-                    title = "GPU acceleration",
-                    summary = null,
-                    checked = llm.useGpu,
-                    showDivider = false,
-                ) {
-                    viewModel.setLocalLlmUseGpu(it)
-                }
-            }
-        }
-
-        item {
-            OneUiSectionLabel("NIGHTTIME SCHEDULE")
-            OneUiCardGroup {
-                OneUiListRow(
-                    title = "Index while charging",
-                    value = NighttimeScheduler.formatWindow(state.nightStartHour, state.nightEndHour),
-                    showDivider = false,
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(21 to 6, 22 to 7, 23 to 7, 0 to 6).forEach { (s, e) ->
-                        OneUiChip(
-                            text = NighttimeScheduler.formatWindow(s, e),
-                            selected = state.nightStartHour == s && state.nightEndHour == e,
-                        ) { viewModel.updateNightWindow(s, e) }
+                    }
+                    item {
+                        OneUiSectionLabel("ON-DEVICE MODELS")
+                        OneUiCardGroup {
+                            val llm = state.localLlm
+                            val spec = LocalLlmManager.OVERNIGHT_MODEL
+                            val downloaded = spec.id in llm.downloadedIds
+                            val downloading = llm.downloadingModelId == spec.id
+                            OneUiListRow(
+                                title = spec.name,
+                                value = when {
+                                    downloading -> "${(llm.downloadProgress * 100).toInt()}%"
+                                    downloaded -> "Ready • ${spec.approxSizeLabel}"
+                                    else -> spec.approxSizeLabel
+                                },
+                                showDivider = true,
+                                onClick = {
+                                    if (!downloaded && !downloading) viewModel.downloadLocalLlm(spec)
+                                },
+                                trailing = {
+                                    when {
+                                        downloading -> OneUiTextButton("Cancel") { viewModel.cancelLocalLlmDownload() }
+                                        downloaded -> OneUiTextButton("Remove") { viewModel.deleteLocalLlm(spec) }
+                                        else -> OneUiTextButton("Download") { viewModel.downloadLocalLlm(spec) }
+                                    }
+                                },
+                            )
+                            if (downloading) {
+                                OneUiProgressBarSection(
+                                    progress = llm.downloadProgress,
+                                    leftLabel = "Downloading ${spec.name}",
+                                    rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
+                            val whisper by WhisperOnDeviceTranscriber.state.collectAsStateWithLifecycle()
+                            val whisperScope = rememberCoroutineScope()
+                            val whisperCtx = LocalContext.current
+                            LaunchedEffect(Unit) {
+                                WhisperOnDeviceTranscriber.refreshState(whisperCtx)
+                            }
+                            OneUiListRow(
+                                title = "Whisper Base (Voice · IT/EN)",
+                                value = when {
+                                    whisper.isDownloading -> "${(whisper.downloadProgress * 100).toInt()}%"
+                                    whisper.downloaded -> "Ready • 74 MB"
+                                    else -> "74 MB"
+                                },
+                                summary = "Lightweight on-device transcription before peer offload",
+                                showDivider = true,
+                                onClick = {
+                                    if (!whisper.downloaded && !whisper.isDownloading) {
+                                        whisperScope.launch { WhisperOnDeviceTranscriber.ensureDownloaded(whisperCtx) }
+                                    }
+                                },
+                                trailing = {
+                                    when {
+                                        whisper.isDownloading -> Unit
+                                        whisper.downloaded -> OneUiTextButton("Remove") {
+                                            WhisperOnDeviceTranscriber.deleteModel(whisperCtx)
+                                        }
+                                        else -> OneUiTextButton("Download") {
+                                            whisperScope.launch { WhisperOnDeviceTranscriber.ensureDownloaded(whisperCtx) }
+                                        }
+                                    }
+                                },
+                            )
+                            if (whisper.isDownloading) {
+                                OneUiProgressBarSection(
+                                    progress = whisper.downloadProgress,
+                                    leftLabel = whisper.statusMessage.ifBlank { "Downloading Whisper Base…" },
+                                    rightLabel = "${(whisper.downloadProgress * 100).toInt()}%",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
+                            val aiCore = state.aiCorePrompt
+                            OneUiListRow(
+                                title = "Fallback (AICore)",
+                                value = aiCore.label,
+                                showDivider = true,
+                                onClick = if (aiCore.isDownloadable) {
+                                    { viewModel.downloadAiCorePromptModel() }
+                                } else {
+                                    null
+                                },
+                                trailing = if (aiCore.isDownloadable) {
+                                    { OneUiTextButton("Download") { viewModel.downloadAiCorePromptModel() } }
+                                } else {
+                                    null
+                                },
+                            )
+                            ToggleRow(
+                                title = "GPU acceleration",
+                                summary = null,
+                                checked = llm.useGpu,
+                                showDivider = false,
+                            ) {
+                                viewModel.setLocalLlmUseGpu(it)
+                            }
+                        }
                     }
                 }
-                OneUiListRow(
-                    title = "Alarms & reminders",
-                    value = if (state.permissions.exactAlarms) "Allowed" else "Allow",
-                    showDivider = false,
-                    onClick = { viewModel.openExactAlarmPermissionSettings() },
-                )
-            }
-        }
 
-        item {
-            OneUiSectionLabel("SECURITY")
-            OneUiCardGroup {
-                ToggleRow(
-                    title = "App Lock",
-                    summary = null,
-                    checked = state.appLockEnabled,
-                ) {
-                    viewModel.setSourceEnabled("app_lock", it)
-                }
-                ToggleRow(
-                    title = "Block screenshots",
-                    summary = null,
-                    checked = state.screenPrivacyLock,
-                    showDivider = false,
-                ) {
-                    viewModel.setSourceEnabled("screen_privacy", it)
-                }
-            }
-        }
-
-        item {
-            OneUiSectionLabel("UPDATES")
-            OneUiCardGroup {
-                OneUiListRow(
-                    title = "Software update",
-                    value = state.updateCheckMessage.ifBlank { "Version ${BuildConfig.VERSION_NAME}" },
-                    showDivider = false,
-                )
-                state.downloadProgress?.let { prog ->
-                    OneUiProgressBarSection(
-                        progress = prog,
-                        leftLabel = "Downloading update...",
-                        rightLabel = "${(prog * 100).toInt()}%",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                SiSettingsSubMenu.CLOUD_BACKUP -> {
+                    cloudBackupSubMenuItems(
+                        state = state,
+                        onSignInGoogle = viewModel::signInGoogleDriveBackup,
+                        onDisconnectGoogle = viewModel::disconnectGoogleDriveBackup,
+                        onToggleAutoBackup = viewModel::setCloudBackupEnabled,
+                        onSavePassphrase = viewModel::saveCloudBackupPassphrase,
+                        onBackupNow = viewModel::triggerCloudBackupNow,
+                        onRestoreNow = viewModel::triggerCloudRestore,
                     )
                 }
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OneUiCapsuleButton(
-                        text = if (state.isCheckingUpdate) "Checking..." else "Check for Updates",
-                        enabled = !state.isCheckingUpdate,
-                        onClick = { viewModel.checkForUpdates() },
-                    )
-                    if (state.updateInfo?.hasUpdate == true && state.updateInfo.apkDownloadUrl != null) {
-                        OneUiCapsuleButton(
-                            text = "Install ${state.updateInfo.latestVersion}",
-                            enabled = state.downloadProgress == null,
-                            onClick = { viewModel.downloadAndInstallUpdate() },
-                        )
+
+                SiSettingsSubMenu.SCHEDULE -> {
+                    item {
+                        OneUiSectionLabel("INDEX WHILE CHARGING")
+                        val windows = listOf(21 to 6, 22 to 7, 23 to 7, 0 to 6)
+                        OneUiCardGroup {
+                            windows.forEachIndexed { idx, (s, e) ->
+                                SiSettingsRadioRow(
+                                    title = NighttimeScheduler.formatWindow(s, e),
+                                    selected = state.nightStartHour == s && state.nightEndHour == e,
+                                    showDivider = idx < windows.lastIndex,
+                                    onClick = { viewModel.updateNightWindow(s, e) },
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        OneUiSectionLabel("PERMISSIONS")
+                        OneUiCardGroup {
+                            OneUiListRow(
+                                title = "Alarms & reminders",
+                                value = if (state.permissions.exactAlarms) "Allowed" else "Allow",
+                                summary = "Allows exact wake-up at the start of your nighttime window",
+                                showDivider = false,
+                                onClick = { viewModel.openExactAlarmPermissionSettings() },
+                            )
+                        }
+                    }
+                }
+
+                SiSettingsSubMenu.SECURITY -> {
+                    item {
+                        OneUiSectionLabel("SECURITY")
+                        OneUiCardGroup {
+                            ToggleRow(
+                                title = "App Lock",
+                                summary = null,
+                                checked = state.appLockEnabled,
+                            ) {
+                                viewModel.setSourceEnabled("app_lock", it)
+                            }
+                            ToggleRow(
+                                title = "Block screenshots",
+                                summary = null,
+                                checked = state.screenPrivacyLock,
+                                showDivider = false,
+                            ) {
+                                viewModel.setSourceEnabled("screen_privacy", it)
+                            }
+                        }
+                    }
+                }
+
+                SiSettingsSubMenu.ABOUT -> {
+                    item {
+                        OneUiSectionLabel("UPDATES")
+                        OneUiCardGroup {
+                            OneUiListRow(
+                                title = "Software update",
+                                value = state.updateCheckMessage.ifBlank { "Version ${BuildConfig.VERSION_NAME}" },
+                                showDivider = false,
+                            )
+                            state.downloadProgress?.let { prog ->
+                                OneUiProgressBarSection(
+                                    progress = prog,
+                                    leftLabel = "Downloading update...",
+                                    rightLabel = "${(prog * 100).toInt()}%",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                OneUiCapsuleButton(
+                                    text = if (state.isCheckingUpdate) "Checking..." else "Check for Updates",
+                                    enabled = !state.isCheckingUpdate,
+                                    onClick = { viewModel.checkForUpdates() },
+                                )
+                                if (state.updateInfo?.hasUpdate == true && state.updateInfo.apkDownloadUrl != null) {
+                                    OneUiCapsuleButton(
+                                        text = "Install ${state.updateInfo.latestVersion}",
+                                        enabled = state.downloadProgress == null,
+                                        onClick = { viewModel.downloadAndInstallUpdate() },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        OneUiSectionLabel("ADVANCED")
+                        OneUiCardGroup {
+                            OneUiListRow(
+                                title = "Developer options",
+                                showDivider = false,
+                                onClick = onOpenDeveloperOptions,
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+}
 
-        item {
-            OneUiSectionLabel("ADVANCED")
-            OneUiCardGroup {
-                OneUiListRow(
-                    title = "Developer options",
-                    showDivider = false,
-                    onClick = onOpenDeveloperOptions,
-                )
+@Composable
+private fun SiSettingsRadioRow(
+    title: String,
+    selected: Boolean,
+    showDivider: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val c = OneUi.colors
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = OneUiDimens.ListRowSingle)
+                .recoilClickable(RecoilKind.List, androidx.compose.ui.graphics.RectangleShape, onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .border(
+                        width = if (selected) 2.dp else 1.5.dp,
+                        color = if (selected) c.accent else c.onSurfaceTertiary,
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(c.accent),
+                    )
+                }
             }
+            Spacer(Modifier.width(14.dp))
+            Text(title, style = OneUi.type.listPrimary, color = c.onSurface)
+        }
+        if (showDivider) {
+            androidx.compose.material3.HorizontalDivider(
+                modifier = Modifier.padding(start = 50.dp, end = 16.dp),
+                thickness = 0.5.dp,
+                color = c.divider,
+            )
         }
     }
 }

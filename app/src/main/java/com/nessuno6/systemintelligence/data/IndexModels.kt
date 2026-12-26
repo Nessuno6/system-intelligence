@@ -321,6 +321,62 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("cloud_confirm_before_send", false)
         set(value) = prefs.edit().putBoolean("cloud_confirm_before_send", value).apply()
 
+    // ─── Encrypted Google Drive Backup (WhatsApp-style appDataFolder) ───
+
+    var cloudBackupEnabled: Boolean
+        get() = prefs.getBoolean("cloud_backup_enabled", false)
+        set(value) = prefs.edit().putBoolean("cloud_backup_enabled", value).apply()
+
+    var cloudBackupSignedIn: Boolean
+        get() = prefs.getBoolean("cloud_backup_signed_in", false)
+        set(value) = prefs.edit().putBoolean("cloud_backup_signed_in", value).apply()
+
+    var cloudBackupLastMs: Long
+        get() = prefs.getLong("cloud_backup_last_ms", 0L)
+        set(value) = prefs.edit().putLong("cloud_backup_last_ms", value).apply()
+
+    var cloudBackupSummary: String
+        get() = prefs.getString("cloud_backup_summary", "").orEmpty()
+        set(value) = prefs.edit().putString("cloud_backup_summary", value).apply()
+
+    var cloudBackupRemoteFileId: String
+        get() = prefs.getString("cloud_backup_remote_file_id", "").orEmpty()
+        set(value) = prefs.edit().putString("cloud_backup_remote_file_id", value).apply()
+
+    var cloudBackupRemoteBytes: Long
+        get() = prefs.getLong("cloud_backup_remote_bytes", 0L)
+        set(value) = prefs.edit().putLong("cloud_backup_remote_bytes", value).apply()
+
+    fun exportAllToJson(): org.json.JSONObject {
+        val root = org.json.JSONObject()
+        for ((k, v) in prefs.all) {
+            // Skip transient local-only sync/update pointers
+            if (k == "last_update_check_ms" || k == "cloud_backup_remote_file_id") continue
+            when (v) {
+                is Boolean, is Int, is Long, is Float, is String -> root.put(k, v)
+            }
+        }
+        return root
+    }
+
+    fun importAllFromJson(root: org.json.JSONObject) {
+        val editor = prefs.edit()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k == "last_update_check_ms" || k == "cloud_backup_remote_file_id") continue
+            val v = root.opt(k)
+            when (v) {
+                is Boolean -> editor.putBoolean(k, v)
+                is Int -> editor.putInt(k, v)
+                is Long -> editor.putLong(k, v)
+                is Double -> editor.putFloat(k, v.toFloat())
+                is String -> editor.putString(k, v)
+            }
+        }
+        editor.apply()
+    }
+
     fun updateTimingEma(current: Float, batchElapsedMs: Long, batchCount: Int): Float {
         if (batchCount <= 0 || batchElapsedMs <= 0L) return current
         val observed = (batchElapsedMs.toFloat() / batchCount.toFloat()).coerceIn(1f, 30_000f)

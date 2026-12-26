@@ -12,8 +12,8 @@ android {
         applicationId = "com.nessuno6.systemintelligence"
         minSdk = 26
         targetSdk = 37
-        versionCode = 45
-        versionName = "2.25.0"
+        versionCode = 46
+        versionName = "2.26.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Nessuno6\"")
         buildConfigField("String", "GITHUB_REPO", "\"system-intelligence\"")
@@ -75,6 +75,7 @@ dependencies {
 
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.play.services)
+    implementation(libs.play.services.auth)
 
     // On-device NPU semantic embeddings & Gemini Nano file descriptions via AICore
     implementation(libs.mlkit.genai.embedding)
