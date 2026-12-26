@@ -35,7 +35,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -47,13 +46,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiCapsuleButton
+import com.nessuno6.systemintelligence.oneui.OneUiGray
 import com.nessuno6.systemintelligence.oneui.OneUiTheme
 import com.nessuno6.systemintelligence.ui.SystemIntelligenceRoot
 import com.nessuno6.systemintelligence.ui.SystemIntelligenceViewModel
+import kotlinx.coroutines.delay
 
 class MainActivity : FragmentActivity() {
 
     private var pendingAiSettingsSection by mutableStateOf<String?>(null)
+    private var windowHasFocus by mutableStateOf(false)
+    private var isBiometricPromptActive = false
 
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -72,7 +75,9 @@ class MainActivity : FragmentActivity() {
             OneUiTheme {
                 val vm: SystemIntelligenceViewModel = viewModel()
                 val state by vm.state.collectAsStateWithLifecycle()
-                var isUnlocked by remember { mutableStateOf(!state.appLockEnabled) }
+                val isUnlocked = state.isAppUnlocked
+                var isResumed by remember { mutableStateOf(false) }
+                var autoPromptedThisResume by remember { mutableStateOf(false) }
                 var authError by remember { mutableStateOf("") }
 
                 // Keep screen protected whenever screenPrivacyLock is ON OR while App Lock is engaged
@@ -85,13 +90,25 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Re-lock automatically whenever the user leaves the app
+                // Re-lock ONLY when actually leaving the app — never on screen rotation or window resize!
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner, state.appLockEnabled) {
                     val observer = LifecycleEventObserver { _, event ->
                         when (event) {
-                            Lifecycle.Event.ON_RESUME -> vm.refreshAll()
-                            Lifecycle.Event.ON_STOP -> if (state.appLockEnabled) isUnlocked = false
+                            Lifecycle.Event.ON_RESUME -> {
+                                isResumed = true
+                                vm.refreshAll()
+                            }
+                            Lifecycle.Event.ON_PAUSE -> {
+                                isResumed = false
+                            }
+                            Lifecycle.Event.ON_STOP -> {
+                                isResumed = false
+                                if (!isChangingConfigurations) {
+                                    autoPromptedThisResume = false
+                                    if (state.appLockEnabled) vm.lockApp()
+                                }
+                            }
                             else -> Unit
                         }
                     }
@@ -99,16 +116,20 @@ class MainActivity : FragmentActivity() {
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
-                // Auto-prompt biometrics when locked
-                LaunchedEffect(state.appLockEnabled, isUnlocked) {
-                    if (state.appLockEnabled && !isUnlocked) {
-                        promptBiometricUnlock(
-                            onSuccess = {
-                                authError = ""
-                                isUnlocked = true
-                            },
-                            onError = { msg -> authError = msg },
-                        )
+                // Auto-prompt biometrics ONLY once resumed & window-focused (so Android never silently drops it)
+                LaunchedEffect(state.appLockEnabled, isUnlocked, isResumed, windowHasFocus) {
+                    if (state.appLockEnabled && !isUnlocked && isResumed && windowHasFocus && !autoPromptedThisResume) {
+                        delay(120L)
+                        if (isResumed && windowHasFocus && !state.isAppUnlocked && !isBiometricPromptActive) {
+                            autoPromptedThisResume = true
+                            promptBiometricUnlock(
+                                onSuccess = {
+                                    authError = ""
+                                    vm.unlockApp()
+                                },
+                                onError = { msg -> authError = msg },
+                            )
+                        }
                     }
                 }
 
@@ -116,10 +137,11 @@ class MainActivity : FragmentActivity() {
                     OneUiAppLockScreen(
                         errorMessage = authError,
                         onUnlockClick = {
+                            authError = ""
                             promptBiometricUnlock(
                                 onSuccess = {
                                     authError = ""
-                                    isUnlocked = true
+                                    vm.unlockApp()
                                 },
                                 onError = { msg -> authError = msg },
                             )
@@ -134,6 +156,11 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        windowHasFocus = hasFocus
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -152,6 +179,7 @@ class MainActivity : FragmentActivity() {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
+        if (isBiometricPromptActive) return
         val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val canAuth = BiometricManager.from(this).canAuthenticate(authenticators)
@@ -161,17 +189,25 @@ class MainActivity : FragmentActivity() {
             return
         }
 
+        isBiometricPromptActive = true
         val executor = ContextCompat.getMainExecutor(this)
         val prompt = BiometricPrompt(
             this,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    isBiometricPromptActive = false
                     onSuccess()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onError(errString.toString())
+                    isBiometricPromptActive = false
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        onError(errString.toString())
+                    }
                 }
             },
         )
@@ -207,7 +243,7 @@ private fun OneUiAppLockScreen(
                     .background(c.accent, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(34.dp)) // ONEUI-FALLBACK
+                Icon(Icons.Rounded.Lock, contentDescription = null, tint = OneUiGray.G01, modifier = Modifier.size(34.dp)) // ONEUI-FALLBACK
             }
             Spacer(Modifier.height(20.dp))
             Text("System Intelligence Locked", style = OneUi.type.toolbarTitle, color = c.onSurface, textAlign = TextAlign.Center)

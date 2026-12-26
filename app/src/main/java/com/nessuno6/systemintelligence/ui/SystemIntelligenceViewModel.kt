@@ -108,6 +108,7 @@ data class MainUiState(
     val lockExternalAccess: Boolean = true,
     val screenPrivacyLock: Boolean = false,
     val appLockEnabled: Boolean = false,
+    val isAppUnlocked: Boolean = true,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val people: List<PersonCluster> = emptyList(),
     val hiddenPeople: List<PersonCluster> = emptyList(),
@@ -185,8 +186,22 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         data class RestoreNow(val passphrase: String) : PendingDriveAction()
     }
 
-    private val _state = MutableStateFlow(MainUiState())
+    private val _state = MutableStateFlow(
+        MainUiState(
+            appLockEnabled = prefs.appLockEnabled,
+            screenPrivacyLock = prefs.screenPrivacyLock,
+            isAppUnlocked = !prefs.appLockEnabled,
+        )
+    )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    fun unlockApp() {
+        _state.update { it.copy(isAppUnlocked = true) }
+    }
+
+    fun lockApp() {
+        _state.update { it.copy(isAppUnlocked = false) }
+    }
 
     private var searchJob: Job? = null
 
