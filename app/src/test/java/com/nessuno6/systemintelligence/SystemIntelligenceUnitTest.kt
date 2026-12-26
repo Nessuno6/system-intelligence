@@ -2,10 +2,14 @@ package com.nessuno6.systemintelligence
 
 import com.nessuno6.systemintelligence.backup.EncryptedBackupCodec
 import com.nessuno6.systemintelligence.data.IndexDatabase
+import com.nessuno6.systemintelligence.data.ProposalStatus
+import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.indexer.DeviceInventory
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NpuVendor
+import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
+import com.nessuno6.systemintelligence.npu.RawProposal
 import com.nessuno6.systemintelligence.updater.GitHubUpdater
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import org.junit.Assert.assertArrayEquals
@@ -140,5 +144,102 @@ class SystemIntelligenceUnitTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun qwenActionFilterRejectsSystemNoiseAndKeepsRealEventsAndTasks() {
+        val prompt = QwenActionAnalyzer.buildActionSystemInstruction()
+        assertTrue(prompt.contains("DEFAULT TO {\"proposals\":[]}"))
+        assertTrue(prompt.contains("NEVER EXTRACT"))
+
+        val noisyTexts = listOf(
+            "Battery power low: 9%. 1 h left. Turn on Power saving to get 1 h 26 m.",
+            "Charge Francesco's S25 Ultra\nCall & text on other devices. Charge to keep from turning off unexpectedly. Battery power 15%",
+            "Platform Notifications: Your project 'pixeldesktopui' was shut down on 2026-12-26. Cancel permanent deletion by 2027-01-24.",
+            "Google Cloud Budget Alert: 100% of budget reached for period Dec 1, 2026 - Dec 31, 2026.",
+            "Lumora 0.1.4 is out. Open Settings > About Lumora to see what's new and install it.",
+            "Resubscribe to keep using your YouTube subscription. Subscription will be cancelled on 28 Dec via Google Play Store.",
+        )
+        for (sample in noisyTexts) {
+            assertTrue("Expected noise to be filtered: $sample", QwenActionAnalyzer.isNonActionableNoiseText(sample, isNotification = true))
+        }
+
+        val realTexts = listOf(
+            "Osteria del Borgo Reservation Confirmed. 2027-02-06 20:30, Via Po 42, 10123 Torino TO. Party size: 4 guests.",
+            "Trenitalia Train Ticket: Torino -> Milano. Frecciarossa 9514 departing 2027-01-29 08:10 from Torino Porta Nuova.",
+            "Da comprare: 3 tagliatelle, 1 pancetta, 6 salsicce.",
+            "Hey Francesco, remember to bring the charger tomorrow at 18:00.",
+        )
+        for (sample in realTexts) {
+            assertFalse("Expected real item to pass filter: $sample", QwenActionAnalyzer.isNonActionableNoiseText(sample, isNotification = true))
+        }
+
+        assertTrue(
+            QwenActionAnalyzer.isNoisyOrInvalidProposal(
+                RawProposal(kind = "REMINDER", title = "Charge Francesco's S25 Ultra", notes = "Battery power 15%"),
+            ),
+        )
+        assertTrue(
+            QwenActionAnalyzer.isNoisyOrInvalidProposal(
+                RawProposal(kind = "NOTES_LIST", title = "List", notes = "Only one item"),
+            ),
+        )
+        assertFalse(
+            QwenActionAnalyzer.isNoisyOrInvalidProposal(
+                RawProposal(
+                    kind = "CALENDAR",
+                    title = "Osteria del Borgo Reservation",
+                    notes = "4 guests",
+                    dateTime = "2027-02-06 20:30",
+                    location = "Via Po 42, Torino",
+                ),
+            ),
+        )
+        assertFalse(
+            QwenActionAnalyzer.isNoisyOrInvalidProposal(
+                RawProposal(kind = "NOTES_LIST", title = "Groceries", notes = "Tagliatelle\nPancetta"),
+            ),
+        )
+    }
+
+    @Test
+    fun proposalSyncKeysAndConflictResolutionKeepDismissAndConfirmConsistent() {
+        val k1 = IndexDatabase.computeProposalSyncKey(
+            ProposedActionKind.REMINDER,
+            "Recover Google Cloud Project pixeldesktopui",
+            "2026-12-26 23:59",
+        )
+        val k2 = IndexDatabase.computeProposalSyncKey(
+            ProposedActionKind.REMINDER,
+            "Recover Google Cloud Project: pixeldesktopui",
+            "2026-12-26 23:59",
+        )
+        assertEquals(k1, k2)
+        assertEquals("notif:gmail:123", IndexDatabase.stripPeerPrefix("peer:abc:peer:def:notif:gmail:123"))
+
+        // Dismissing on peer overrides local PENDING even if peer clock is slightly behind
+        assertEquals(
+            ProposalStatus.REJECTED to 2000L,
+            IndexDatabase.resolveSyncedProposalStatus(ProposalStatus.PENDING, 2000L, ProposalStatus.REJECTED, 1500L),
+        )
+        // Confirming on peer overrides local PENDING
+        assertEquals(
+            ProposalStatus.APPROVED to 3000L,
+            IndexDatabase.resolveSyncedProposalStatus(ProposalStatus.PENDING, 2000L, ProposalStatus.APPROVED, 3000L),
+        )
+        // Stale PENDING snapshot from peer NEVER resurrects local REJECTED or APPROVED
+        assertEquals(
+            ProposalStatus.REJECTED to 2000L,
+            IndexDatabase.resolveSyncedProposalStatus(ProposalStatus.REJECTED, 2000L, ProposalStatus.PENDING, 9999L),
+        )
+        assertEquals(
+            ProposalStatus.APPROVED to 2000L,
+            IndexDatabase.resolveSyncedProposalStatus(ProposalStatus.APPROVED, 2000L, ProposalStatus.PENDING, 9999L),
+        )
+        // Re-approving a previously dismissed action wins by newer timestamp (LWW)
+        assertEquals(
+            ProposalStatus.APPROVED to 5000L,
+            IndexDatabase.resolveSyncedProposalStatus(ProposalStatus.REJECTED, 2000L, ProposalStatus.APPROVED, 5000L),
+        )
     }
 }

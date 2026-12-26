@@ -5,6 +5,9 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
@@ -132,11 +135,22 @@ class IndexDatabase private constructor(context: Context) :
                 source_title TEXT NOT NULL DEFAULT '',
                 model_name TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'PENDING',
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                sync_key TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX idx_proposals_status ON proposed_actions(status, created_at_ms DESC)")
+        db.execSQL("CREATE INDEX idx_proposals_sync_key ON proposed_actions(sync_key)")
+        db.execSQL(
+            """
+            CREATE TABLE proposal_tombstones (
+                sync_key TEXT PRIMARY KEY,
+                deleted_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -235,6 +249,33 @@ class IndexDatabase private constructor(context: Context) :
                 """.trimIndent(),
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposed_actions(status, created_at_ms DESC)")
+        }
+        if (oldVersion < 12) {
+            runCatching { db.execSQL("ALTER TABLE proposed_actions ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE proposed_actions ADD COLUMN sync_key TEXT NOT NULL DEFAULT ''") }
+            runCatching { db.execSQL("UPDATE proposed_actions SET updated_at_ms = created_at_ms WHERE updated_at_ms = 0") }
+            runCatching {
+                db.rawQuery("SELECT id, kind, title, date_time_label FROM proposed_actions WHERE sync_key = ''", null).use { c ->
+                    while (c.moveToNext()) {
+                        val rowId = c.getLong(0)
+                        val kind = ProposedActionKind.fromKey(c.getString(1))
+                        val title = c.getString(2).orEmpty()
+                        val dt = c.getString(3).orEmpty()
+                        val key = computeProposalSyncKey(kind, title, dt)
+                        val cv = ContentValues().apply { put("sync_key", key) }
+                        db.update("proposed_actions", cv, "id = ?", arrayOf(rowId.toString()))
+                    }
+                }
+            }
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_proposals_sync_key ON proposed_actions(sync_key)")
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS proposal_tombstones (
+                    sync_key TEXT PRIMARY KEY,
+                    deleted_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
         }
     }
 
@@ -1512,6 +1553,10 @@ class IndexDatabase private constructor(context: Context) :
 
     @Synchronized
     fun insertProposedAction(action: ProposedAction): Long {
+        val effectiveSyncKey = action.syncKey.ifBlank {
+            computeProposalSyncKey(action.kind, action.title, action.dateTimeLabel)
+        }
+        val effectiveUpdatedMs = if (action.updatedAtMs > 0L) action.updatedAtMs else action.createdAtMs
         val cv = ContentValues().apply {
             put("kind", action.kind.key)
             put("title", action.title)
@@ -1525,8 +1570,12 @@ class IndexDatabase private constructor(context: Context) :
             put("model_name", action.modelName)
             put("status", action.status.key)
             put("created_at_ms", action.createdAtMs)
+            put("updated_at_ms", effectiveUpdatedMs)
+            put("sync_key", effectiveSyncKey)
         }
-        return writableDatabase.insert("proposed_actions", null, cv)
+        val id = writableDatabase.insert("proposed_actions", null, cv)
+        if (id > 0L) notifyProposalsChangedLocal()
+        return id
     }
 
     @Synchronized
@@ -1544,42 +1593,88 @@ class IndexDatabase private constructor(context: Context) :
         }
         readableDatabase.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ProposedAction(
-                        id = c.getLong(c.getColumnIndexOrThrow("id")),
-                        kind = ProposedActionKind.fromKey(c.getString(c.getColumnIndexOrThrow("kind"))),
-                        title = c.getString(c.getColumnIndexOrThrow("title")),
-                        notes = c.getString(c.getColumnIndexOrThrow("notes")),
-                        dateTimeLabel = c.getString(c.getColumnIndexOrThrow("date_time_label")),
-                        startEpochMs = c.getLong(c.getColumnIndexOrThrow("start_epoch_ms")),
-                        endEpochMs = c.getLong(c.getColumnIndexOrThrow("end_epoch_ms")),
-                        location = c.getString(c.getColumnIndexOrThrow("location")),
-                        sourceItemId = c.getString(c.getColumnIndexOrThrow("source_item_id")),
-                        sourceTitle = c.getString(c.getColumnIndexOrThrow("source_title")),
-                        modelName = c.getString(c.getColumnIndexOrThrow("model_name")),
-                        status = ProposalStatus.fromKey(c.getString(c.getColumnIndexOrThrow("status"))),
-                        createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms")),
-                    ),
-                )
+                list.add(cursorToProposedAction(c))
             }
         }
         return list
     }
 
-    @Synchronized
-    fun hasProposalForSourceAndTitle(sourceItemId: String, title: String): Boolean {
-        readableDatabase.rawQuery(
-            "SELECT 1 FROM proposed_actions WHERE (source_item_id = ? AND source_item_id != '') OR LOWER(title) = LOWER(?) LIMIT 1",
-            arrayOf(sourceItemId, title.trim()),
-        ).use { c ->
-            return c.moveToFirst()
-        }
+    private fun cursorToProposedAction(c: Cursor): ProposedAction {
+        val kind = ProposedActionKind.fromKey(c.getString(c.getColumnIndexOrThrow("kind")))
+        val title = c.getString(c.getColumnIndexOrThrow("title"))
+        val dtLabel = c.getString(c.getColumnIndexOrThrow("date_time_label"))
+        val createdMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms"))
+        val updatedIdx = c.getColumnIndex("updated_at_ms")
+        val updatedMs = if (updatedIdx >= 0) c.getLong(updatedIdx).takeIf { it > 0L } ?: createdMs else createdMs
+        val syncKeyIdx = c.getColumnIndex("sync_key")
+        val syncKey = if (syncKeyIdx >= 0) c.getString(syncKeyIdx).orEmpty() else ""
+        return ProposedAction(
+            id = c.getLong(c.getColumnIndexOrThrow("id")),
+            kind = kind,
+            title = title,
+            notes = c.getString(c.getColumnIndexOrThrow("notes")),
+            dateTimeLabel = dtLabel,
+            startEpochMs = c.getLong(c.getColumnIndexOrThrow("start_epoch_ms")),
+            endEpochMs = c.getLong(c.getColumnIndexOrThrow("end_epoch_ms")),
+            location = c.getString(c.getColumnIndexOrThrow("location")),
+            sourceItemId = c.getString(c.getColumnIndexOrThrow("source_item_id")),
+            sourceTitle = c.getString(c.getColumnIndexOrThrow("source_title")),
+            modelName = c.getString(c.getColumnIndexOrThrow("model_name")),
+            status = ProposalStatus.fromKey(c.getString(c.getColumnIndexOrThrow("status"))),
+            createdAtMs = createdMs,
+            updatedAtMs = updatedMs,
+            syncKey = syncKey.ifBlank { computeProposalSyncKey(kind, title, dtLabel) },
+        )
     }
 
     @Synchronized
-    fun updateProposalStatus(id: Long, status: ProposalStatus) {
-        val cv = ContentValues().apply { put("status", status.key) }
-        writableDatabase.update("proposed_actions", cv, "id = ?", arrayOf(id.toString()))
+    fun hasProposalForSourceAndTitle(
+        sourceItemId: String,
+        title: String,
+        kind: ProposedActionKind? = null,
+        dateTimeLabel: String = "",
+    ): Boolean {
+        val cleanSource = sourceItemId.trim()
+        val normTitle = normalizeForMatch(title)
+        val candidateSyncKey = kind?.let { computeProposalSyncKey(it, title, dateTimeLabel) }.orEmpty()
+
+        if (candidateSyncKey.isNotBlank()) {
+            readableDatabase.rawQuery(
+                "SELECT 1 FROM proposal_tombstones WHERE sync_key = ? LIMIT 1",
+                arrayOf(candidateSyncKey),
+            ).use { c ->
+                if (c.moveToFirst()) return true
+            }
+        }
+
+        readableDatabase.rawQuery(
+            "SELECT source_item_id, title, sync_key FROM proposed_actions ORDER BY created_at_ms DESC LIMIT 250",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val existingSource = c.getString(0).orEmpty().trim()
+                val existingTitle = c.getString(1).orEmpty()
+                val existingSyncKey = c.getString(2).orEmpty()
+                if (cleanSource.isNotBlank() && existingSource == cleanSource) return true
+                if (candidateSyncKey.isNotBlank() && existingSyncKey == candidateSyncKey) return true
+                if (normTitle.length >= 4 && normalizeForMatch(existingTitle) == normTitle) return true
+            }
+        }
+        return false
+    }
+
+    @Synchronized
+    fun updateProposalStatus(
+        id: Long,
+        status: ProposalStatus,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val cv = ContentValues().apply {
+            put("status", status.key)
+            put("updated_at_ms", updatedAtMs)
+        }
+        val rows = writableDatabase.update("proposed_actions", cv, "id = ?", arrayOf(id.toString()))
+        if (rows > 0) notifyProposalsChangedLocal()
     }
 
     /**
@@ -1601,7 +1696,8 @@ class IndexDatabase private constructor(context: Context) :
 
         for (p in pending) {
             if (kind != null && p.kind != kind) continue
-            val sourceMatches = cleanSource.isNotBlank() && p.sourceItemId == cleanSource
+            val sourceMatches = cleanSource.isNotBlank() &&
+                (p.sourceItemId == cleanSource || stripPeerPrefix(p.sourceItemId) == stripPeerPrefix(cleanSource))
             val titleMatches = if (normHint.length >= 4) {
                 val pTitle = normalizeForMatch(p.title)
                 val pSourceTitle = normalizeForMatch(p.sourceTitle)
@@ -1618,12 +1714,329 @@ class IndexDatabase private constructor(context: Context) :
         return updated
     }
 
-    private fun normalizeForMatch(raw: String): String =
-        raw.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+    private fun normalizeForMatch(raw: String): String = normalizeProposalTitle(raw)
 
     @Synchronized
-    fun deleteProposedAction(id: Long) {
-        writableDatabase.delete("proposed_actions", "id = ?", arrayOf(id.toString()))
+    fun deleteProposedAction(id: Long, deletedAtMs: Long = System.currentTimeMillis()) {
+        val db = writableDatabase
+        db.beginTransaction()
+        var changed = false
+        try {
+            var syncKey = ""
+            db.rawQuery(
+                "SELECT kind, title, date_time_label, sync_key FROM proposed_actions WHERE id = ? LIMIT 1",
+                arrayOf(id.toString()),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val existingKey = c.getString(3).orEmpty()
+                    syncKey = existingKey.ifBlank {
+                        computeProposalSyncKey(
+                            ProposedActionKind.fromKey(c.getString(0)),
+                            c.getString(1).orEmpty(),
+                            c.getString(2).orEmpty(),
+                        )
+                    }
+                }
+            }
+            if (syncKey.isNotBlank()) {
+                val tcv = ContentValues().apply {
+                    put("sync_key", syncKey)
+                    put("deleted_at_ms", deletedAtMs)
+                }
+                db.insertWithOnConflict("proposal_tombstones", null, tcv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            changed = db.delete("proposed_actions", "id = ?", arrayOf(id.toString())) > 0
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (changed) notifyProposalsChangedLocal()
+    }
+
+    data class ProposalSyncImportResult(
+        val received: Int,
+        val inserted: Int,
+        val updated: Int,
+        val deleted: Int,
+    )
+
+    private fun buildProposalsSyncArraysLocked(
+        db: SQLiteDatabase,
+        limit: Int = 150,
+    ): Pair<org.json.JSONArray, org.json.JSONArray> {
+        val proposalsArr = org.json.JSONArray()
+        db.rawQuery(
+            "SELECT * FROM proposed_actions ORDER BY updated_at_ms DESC, created_at_ms DESC LIMIT ?",
+            arrayOf(limit.coerceIn(1, 250).toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val p = cursorToProposedAction(c)
+                proposalsArr.put(
+                    org.json.JSONObject().apply {
+                        put("sync_key", p.syncKey)
+                        put("kind", p.kind.key)
+                        put("title", p.title)
+                        put("notes", p.notes)
+                        put("date_time_label", p.dateTimeLabel)
+                        put("start_epoch_ms", p.startEpochMs)
+                        put("end_epoch_ms", p.endEpochMs)
+                        put("location", p.location)
+                        put("source_item_id", p.sourceItemId)
+                        put("source_title", p.sourceTitle)
+                        put("model_name", p.modelName)
+                        put("status", p.status.key)
+                        put("created_at_ms", p.createdAtMs)
+                        put("updated_at_ms", p.updatedAtMs)
+                    },
+                )
+            }
+        }
+
+        val cutoff = System.currentTimeMillis() - 60L * 24L * 3600L * 1000L
+        val tombstonesArr = org.json.JSONArray()
+        db.rawQuery(
+            "SELECT sync_key, deleted_at_ms FROM proposal_tombstones WHERE deleted_at_ms >= ? ORDER BY deleted_at_ms DESC LIMIT 200",
+            arrayOf(cutoff.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                tombstonesArr.put(
+                    org.json.JSONObject()
+                        .put("sync_key", c.getString(0))
+                        .put("deleted_at_ms", c.getLong(1)),
+                )
+            }
+        }
+        return proposalsArr to tombstonesArr
+    }
+
+    /**
+     * Exports all local proposals (Pending, Approved, Dismissed) and deletion tombstones
+     * for real-time end-to-end encrypted cross-device sync via Better Ecosystem Services.
+     */
+    @Synchronized
+    fun exportProposalsSyncJson(limit: Int = 150): Pair<String, Int> {
+        val (proposalsArr, tombstonesArr) = buildProposalsSyncArraysLocked(readableDatabase, limit)
+        val root = org.json.JSONObject()
+            .put("version", 1)
+            .put("exported_at_ms", System.currentTimeMillis())
+            .put("proposals", proposalsArr)
+            .put("tombstones", tombstonesArr)
+        return root.toString() to (proposalsArr.length() + tombstonesArr.length())
+    }
+
+    /**
+     * Imports proposals and tombstones from a paired device, applying conflict-free status sync
+     * so dismissing, confirming, or removing an action on one device propagates to all paired devices.
+     */
+    @Synchronized
+    fun importProposalsSyncJson(
+        peerId: String,
+        peerName: String,
+        rawJson: String,
+    ): ProposalSyncImportResult {
+        val root = runCatching { org.json.JSONObject(rawJson) }.getOrNull()
+            ?: return ProposalSyncImportResult(0, 0, 0, 0)
+        val propArr = root.optJSONArray("proposals")
+        val tombArr = root.optJSONArray("tombstones")
+        if ((propArr == null || propArr.length() == 0) && (tombArr == null || tombArr.length() == 0)) {
+            return ProposalSyncImportResult(0, 0, 0, 0)
+        }
+        val peerTag = peerId.replace(Regex("[^A-Za-z0-9]"), "").take(8).ifBlank { "remote" }
+        val cleanPeer = peerName.trim().ifBlank { "Paired device" }
+        val db = writableDatabase
+        val result: ProposalSyncImportResult
+        db.beginTransaction()
+        try {
+            result = mergeSyncedProposalsLocked(
+                db = db,
+                peerTag = peerTag,
+                cleanPeer = cleanPeer,
+                propArr = propArr,
+                tombArr = tombArr,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (result.inserted > 0 || result.updated > 0 || result.deleted > 0) {
+            notifyProposalsChangedLocal()
+        }
+        return result
+    }
+
+    private fun mergeSyncedProposalsLocked(
+        db: SQLiteDatabase,
+        peerTag: String,
+        cleanPeer: String,
+        propArr: org.json.JSONArray?,
+        tombArr: org.json.JSONArray?,
+    ): ProposalSyncImportResult {
+        var inserted = 0
+        var updated = 0
+        var deleted = 0
+
+        // Load current tombstones
+        val tombstones = HashMap<String, Long>()
+        db.rawQuery("SELECT sync_key, deleted_at_ms FROM proposal_tombstones", null).use { c ->
+            while (c.moveToNext()) tombstones[c.getString(0)] = c.getLong(1)
+        }
+
+        // Load existing proposals for matching
+        val existing = mutableListOf<ProposedAction>()
+        db.rawQuery("SELECT * FROM proposed_actions ORDER BY updated_at_ms DESC LIMIT 400", null).use { c ->
+            while (c.moveToNext()) existing += cursorToProposedAction(c)
+        }
+
+        // 1. Apply incoming tombstones (deletions)
+        if (tombArr != null) {
+            for (i in 0 until tombArr.length()) {
+                val t = tombArr.optJSONObject(i) ?: continue
+                val key = t.optString("sync_key").trim()
+                val delMs = t.optLong("deleted_at_ms", 0L)
+                if (key.isBlank() || delMs <= 0L) continue
+                val prevDel = tombstones[key] ?: 0L
+                if (delMs > prevDel) {
+                    val cv = ContentValues().apply {
+                        put("sync_key", key)
+                        put("deleted_at_ms", delMs)
+                    }
+                    db.insertWithOnConflict("proposal_tombstones", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    tombstones[key] = delMs
+                }
+                val matchingRows = existing.filter { it.syncKey == key && it.updatedAtMs <= delMs }
+                for (row in matchingRows) {
+                    if (db.delete("proposed_actions", "id = ?", arrayOf(row.id.toString())) > 0) {
+                        deleted++
+                        existing.remove(row)
+                    }
+                }
+            }
+        }
+
+        // 2. Apply incoming proposals & status updates
+        val received = propArr?.length() ?: 0
+        if (propArr != null) {
+            for (i in 0 until propArr.length()) {
+                val p = propArr.optJSONObject(i) ?: continue
+                val pTitle = p.optString("title").trim()
+                if (pTitle.length < 3) continue
+                val kind = ProposedActionKind.fromKey(p.optString("kind"))
+                val dtLabel = p.optString("date_time_label").trim()
+                val syncKey = p.optString("sync_key").trim().ifBlank {
+                    computeProposalSyncKey(kind, pTitle, dtLabel)
+                }
+                val incomingStatus = ProposalStatus.fromKey(p.optString("status", ProposalStatus.PENDING.key))
+                val createdMs = p.optLong("created_at_ms", System.currentTimeMillis())
+                val incomingUpdatedMs = p.optLong("updated_at_ms", createdMs).takeIf { it > 0L } ?: createdMs
+
+                val tombMs = tombstones[syncKey]
+                if (tombMs != null && tombMs >= incomingUpdatedMs) {
+                    continue
+                }
+
+                val rawSrc = p.optString("source_item_id").trim()
+                val canonicalIncomingSrc = stripPeerPrefix(rawSrc)
+                val normIncomingTitle = normalizeProposalTitle(pTitle)
+                val incomingDateDay = dtLabel.take(10).takeIf { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) }.orEmpty()
+
+                val matchIdx = existing.indexOfFirst { local ->
+                    if (local.syncKey == syncKey) return@indexOfFirst true
+                    if (canonicalIncomingSrc.isNotBlank() &&
+                        stripPeerPrefix(local.sourceItemId) == canonicalIncomingSrc &&
+                        normalizeProposalTitle(local.title) == normIncomingTitle
+                    ) {
+                        return@indexOfFirst true
+                    }
+                    if (local.kind == kind &&
+                        normIncomingTitle.length >= 4 &&
+                        normalizeProposalTitle(local.title) == normIncomingTitle
+                    ) {
+                        val localDateDay = local.dateTimeLabel.trim().take(10)
+                            .takeIf { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) }.orEmpty()
+                        if (localDateDay.isBlank() || incomingDateDay.isBlank() || localDateDay == incomingDateDay) {
+                            return@indexOfFirst true
+                        }
+                    }
+                    false
+                }
+
+                if (matchIdx >= 0) {
+                    val local = existing[matchIdx]
+                    val (resolvedStatus, resolvedUpdatedMs) = resolveSyncedProposalStatus(
+                        localStatus = local.status,
+                        localUpdatedMs = local.updatedAtMs,
+                        incomingStatus = incomingStatus,
+                        incomingUpdatedMs = incomingUpdatedMs,
+                    )
+                    val needsUpdate = resolvedStatus != local.status ||
+                        resolvedUpdatedMs > local.updatedAtMs ||
+                        local.syncKey != syncKey
+                    if (needsUpdate) {
+                        val cv = ContentValues().apply {
+                            put("status", resolvedStatus.key)
+                            put("updated_at_ms", resolvedUpdatedMs)
+                            if (local.syncKey.isBlank()) put("sync_key", syncKey)
+                        }
+                        db.update("proposed_actions", cv, "id = ?", arrayOf(local.id.toString()))
+                        existing[matchIdx] = local.copy(
+                            status = resolvedStatus,
+                            updatedAtMs = resolvedUpdatedMs,
+                            syncKey = local.syncKey.ifBlank { syncKey },
+                        )
+                        if (resolvedStatus != local.status) updated++
+                    }
+                } else {
+                    val storedSrc = when {
+                        rawSrc.isBlank() -> ""
+                        rawSrc.startsWith("peer:") -> rawSrc
+                        else -> "peer:$peerTag:$rawSrc"
+                    }
+                    val cv = ContentValues().apply {
+                        put("kind", kind.key)
+                        put("title", pTitle)
+                        put("notes", p.optString("notes"))
+                        put("date_time_label", dtLabel)
+                        put("start_epoch_ms", p.optLong("start_epoch_ms", 0L))
+                        put("end_epoch_ms", p.optLong("end_epoch_ms", 0L))
+                        put("location", p.optString("location"))
+                        put("source_item_id", storedSrc)
+                        put("source_title", p.optString("source_title").ifBlank { cleanPeer })
+                        put("model_name", p.optString("model_name").ifBlank { "Synced from $cleanPeer" })
+                        put("status", incomingStatus.key)
+                        put("created_at_ms", createdMs)
+                        put("updated_at_ms", incomingUpdatedMs)
+                        put("sync_key", syncKey)
+                    }
+                    val newId = db.insert("proposed_actions", null, cv)
+                    if (newId > 0L) {
+                        existing += ProposedAction(
+                            id = newId,
+                            kind = kind,
+                            title = pTitle,
+                            notes = p.optString("notes"),
+                            dateTimeLabel = dtLabel,
+                            startEpochMs = p.optLong("start_epoch_ms", 0L),
+                            endEpochMs = p.optLong("end_epoch_ms", 0L),
+                            location = p.optString("location"),
+                            sourceItemId = storedSrc,
+                            sourceTitle = p.optString("source_title").ifBlank { cleanPeer },
+                            modelName = p.optString("model_name").ifBlank { "Synced from $cleanPeer" },
+                            status = incomingStatus,
+                            createdAtMs = createdMs,
+                            updatedAtMs = incomingUpdatedMs,
+                            syncKey = syncKey,
+                        )
+                        inserted++
+                    }
+                }
+            }
+        }
+        return ProposalSyncImportResult(
+            received = received,
+            inserted = inserted,
+            updated = updated,
+            deleted = deleted,
+        )
     }
 
     // --- Cross-Device Nighttime Scanned Index Sync (via Better Ecosystem Services) ---
@@ -1697,25 +2110,10 @@ class IndexDatabase private constructor(context: Context) :
             }
         }
 
-        val proposalsArr = org.json.JSONArray()
-        if (offset == 0) {
-            for (p in getProposedActions(statusFilter = ProposalStatus.PENDING, limit = 25)) {
-                proposalsArr.put(
-                    org.json.JSONObject().apply {
-                        put("kind", p.kind.key)
-                        put("title", p.title)
-                        put("notes", p.notes)
-                        put("date_time_label", p.dateTimeLabel)
-                        put("start_epoch_ms", p.startEpochMs)
-                        put("end_epoch_ms", p.endEpochMs)
-                        put("location", p.location)
-                        put("source_item_id", p.sourceItemId)
-                        put("source_title", p.sourceTitle)
-                        put("model_name", p.modelName)
-                        put("created_at_ms", p.createdAtMs)
-                    },
-                )
-            }
+        val (proposalsArr, tombstonesArr) = if (offset == 0) {
+            buildProposalsSyncArraysLocked(readableDatabase, limit = 100)
+        } else {
+            org.json.JSONArray() to org.json.JSONArray()
         }
 
         val hasMore = itemsArr.length() >= limit.coerceIn(1, 60)
@@ -1726,6 +2124,7 @@ class IndexDatabase private constructor(context: Context) :
             .put("has_more", hasMore)
             .put("items", itemsArr)
             .put("proposals", proposalsArr)
+            .put("tombstones", tombstonesArr)
         return root.toString() to itemsArr.length()
     }
 
@@ -1807,35 +2206,22 @@ class IndexDatabase private constructor(context: Context) :
             }
 
             val propArr = root.optJSONArray("proposals")
-            if (propArr != null) {
-                for (i in 0 until propArr.length()) {
-                    val p = propArr.optJSONObject(i) ?: continue
-                    val pTitle = p.optString("title").trim()
-                    if (pTitle.length < 3) continue
-                    val srcId = p.optString("source_item_id").let { if (it.isBlank()) "" else "peer:$peerTag:$it" }
-                    if (hasProposalForSourceAndTitle(srcId, pTitle)) continue
-                    insertProposedAction(
-                        ProposedAction(
-                            kind = ProposedActionKind.fromKey(p.optString("kind")),
-                            title = pTitle,
-                            notes = p.optString("notes"),
-                            dateTimeLabel = p.optString("date_time_label"),
-                            startEpochMs = p.optLong("start_epoch_ms", 0L),
-                            endEpochMs = p.optLong("end_epoch_ms", 0L),
-                            location = p.optString("location"),
-                            sourceItemId = srcId,
-                            sourceTitle = p.optString("source_title").ifBlank { cleanPeer },
-                            modelName = p.optString("model_name").ifBlank { "Synced from $cleanPeer" },
-                            status = ProposalStatus.PENDING,
-                            createdAtMs = p.optLong("created_at_ms", System.currentTimeMillis()),
-                        ),
-                    )
-                    proposalsImported++
-                }
-            }
+            val tombArr = root.optJSONArray("tombstones")
+            val propMerge = mergeSyncedProposalsLocked(
+                db = db,
+                peerTag = peerTag,
+                cleanPeer = cleanPeer,
+                propArr = propArr,
+                tombArr = tombArr,
+            )
+            proposalsImported = propMerge.inserted + propMerge.updated + propMerge.deleted
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+
+        if (proposalsImported > 0) {
+            notifyProposalsChangedLocal()
         }
 
         return IndexSyncImportResult(
@@ -1854,7 +2240,86 @@ class IndexDatabase private constructor(context: Context) :
 
     companion object {
         const val DB_NAME = "system_intelligence_index.db"
-        private const val DB_VERSION = 11
+        private const val DB_VERSION = 12
+
+        private val _proposalsChangedVersion = MutableStateFlow(0L)
+        val proposalsChangedVersion: StateFlow<Long> = _proposalsChangedVersion.asStateFlow()
+
+        private fun notifyProposalsChangedLocal() {
+            _proposalsChangedVersion.value = _proposalsChangedVersion.value + 1L
+        }
+
+        fun normalizeProposalTitle(raw: String): String =
+            raw.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+
+        fun stripPeerPrefix(sourceItemId: String): String {
+            var cur = sourceItemId.trim()
+            while (cur.startsWith("peer:")) {
+                val afterPeer = cur.substring(5)
+                val idx = afterPeer.indexOf(':')
+                if (idx < 0) break
+                cur = afterPeer.substring(idx + 1)
+            }
+            return cur
+        }
+
+        fun computeProposalSyncKey(
+            kind: ProposedActionKind,
+            title: String,
+            dateTimeLabel: String = "",
+        ): String {
+            val normTitle = normalizeProposalTitle(title)
+            val dateDay = dateTimeLabel.trim().take(10)
+                .takeIf { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) }.orEmpty()
+            return buildString {
+                append(kind.key)
+                append('|')
+                append(normTitle)
+                if (dateDay.isNotBlank()) {
+                    append('|')
+                    append(dateDay)
+                }
+            }
+        }
+
+        /**
+         * Conflict-free resolution for synced proposal statuses:
+         * - Any confirmed/dismissed (non-PENDING) decision beats PENDING regardless of clock skew.
+         * - Between two non-PENDING decisions (APPROVED vs REJECTED), Last-Write-Wins by updatedAtMs
+         *   (with APPROVED breaking exact timestamp ties deterministically).
+         */
+        fun resolveSyncedProposalStatus(
+            localStatus: ProposalStatus,
+            localUpdatedMs: Long,
+            incomingStatus: ProposalStatus,
+            incomingUpdatedMs: Long,
+        ): Pair<ProposalStatus, Long> {
+            return when {
+                localStatus == ProposalStatus.PENDING && incomingStatus != ProposalStatus.PENDING -> {
+                    incomingStatus to maxOf(localUpdatedMs, incomingUpdatedMs)
+                }
+                localStatus != ProposalStatus.PENDING && incomingStatus == ProposalStatus.PENDING -> {
+                    localStatus to localUpdatedMs
+                }
+                localStatus == incomingStatus -> {
+                    localStatus to maxOf(localUpdatedMs, incomingUpdatedMs)
+                }
+                incomingUpdatedMs > localUpdatedMs -> {
+                    incomingStatus to incomingUpdatedMs
+                }
+                incomingUpdatedMs < localUpdatedMs -> {
+                    localStatus to localUpdatedMs
+                }
+                else -> {
+                    val winner = if (localStatus == ProposalStatus.APPROVED || incomingStatus == ProposalStatus.APPROVED) {
+                        ProposalStatus.APPROVED
+                    } else {
+                        incomingStatus
+                    }
+                    winner to maxOf(localUpdatedMs, incomingUpdatedMs)
+                }
+            }
+        }
 
         @Volatile
         private var instance: IndexDatabase? = null

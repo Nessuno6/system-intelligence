@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Notifications
@@ -147,6 +148,7 @@ import java.io.File
 private enum class SiSettingsSubMenu(val title: String) {
     NONE("Settings"),
     AI_MODELS("AI & models"),
+    CONNECTED_ACCOUNTS("Connected accounts"),
     CLOUD_BACKUP("Cloud backup"),
     SCHEDULE("Nighttime schedule"),
     SECURITY("Security & privacy"),
@@ -177,11 +179,25 @@ fun SystemIntelligenceRoot(
         viewModel.onGoogleDriveConsentResult(result.data)
     }
 
+    val youtubeConsentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.onYouTubeConsentResult(result.data)
+    }
+
     LaunchedEffect(state.pendingDriveConsent) {
         val pending = state.pendingDriveConsent ?: return@LaunchedEffect
         viewModel.consumePendingDriveConsent()
         runCatching {
             driveConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+        }
+    }
+
+    LaunchedEffect(state.pendingYouTubeConsent) {
+        val pending = state.pendingYouTubeConsent ?: return@LaunchedEffect
+        viewModel.consumePendingYouTubeConsent()
+        runCatching {
+            youtubeConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
         }
     }
 
@@ -209,6 +225,9 @@ fun SystemIntelligenceRoot(
                 }
                 "backup" -> {
                     settingsSubMenu = SiSettingsSubMenu.CLOUD_BACKUP
+                }
+                "accounts" -> {
+                    settingsSubMenu = SiSettingsSubMenu.CONNECTED_ACCOUNTS
                 }
             }
             onConsumeInitialSection()
@@ -1464,6 +1483,13 @@ private fun SettingsTab(
                         onClick = { onSelectSubMenu(SiSettingsSubMenu.AI_MODELS) },
                     )
                     OneUiListRow(
+                        title = "Connected accounts",
+                        summary = state.connectedAccounts.settingsSummary(),
+                        leadingIcon = rememberVectorPainter(Icons.Rounded.Link), // ONEUI-FALLBACK
+                        showDivider = true,
+                        onClick = { onSelectSubMenu(SiSettingsSubMenu.CONNECTED_ACCOUNTS) },
+                    )
+                    OneUiListRow(
                         title = "Cloud backup",
                         summary = "Google Drive · $backupStatusShort",
                         leadingIcon = rememberVectorPainter(Icons.Rounded.CloudDone), // ONEUI-FALLBACK
@@ -1506,6 +1532,7 @@ private fun SettingsTab(
     }
 
     // Sub-menu page with clean top-left Back button + compact One UI title
+    val activityCtx = LocalContext.current
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(
         modifier = Modifier
@@ -1684,6 +1711,24 @@ private fun SettingsTab(
                             }
                         }
                     }
+                }
+
+                SiSettingsSubMenu.CONNECTED_ACCOUNTS -> {
+                    connectedAccountsSubMenuItems(
+                        state = state,
+                        onSignInYouTube = viewModel::signInYouTubeAccount,
+                        onSyncYouTube = viewModel::signInYouTubeAccount,
+                        onDisconnectYouTube = viewModel::disconnectYouTubeAccount,
+                        onAddYouTubeChannel = viewModel::addYouTubeChannel,
+                        onRemoveYouTubeChannel = viewModel::removeYouTubeChannel,
+                        onSaveSpotifyClientId = viewModel::setSpotifyClientId,
+                        onSignInSpotify = { id -> viewModel.signInSpotifyAccount(activityCtx, id) },
+                        onDisconnectSpotify = viewModel::disconnectSpotifyAccount,
+                        onAddSpotifyArtist = viewModel::addSpotifyArtist,
+                        onRemoveSpotifyArtist = viewModel::removeSpotifyArtist,
+                        onAddSpotifyPlaylist = viewModel::addSpotifyPlaylist,
+                        onRemoveSpotifyPlaylist = viewModel::removeSpotifyPlaylist,
+                    )
                 }
 
                 SiSettingsSubMenu.CLOUD_BACKUP -> {

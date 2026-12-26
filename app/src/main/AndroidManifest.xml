@@ -37,6 +37,7 @@
     <!-- Package visibility for Better Ecosystem Services & My Collection -->
     <queries>
         <package android:name="com.deangelis.betterecosystemservices" />
+        <package android:name="com.deangelis.betterecosystemservices.plugin.intelligence" />
         <package android:name="com.nessuno6.mycollection" />
     </queries>
 
@@ -73,6 +74,24 @@
             <intent-filter>
                 <action android:name="com.nessuno6.systemintelligence.ACTION_OPEN_AI_SETTINGS" />
                 <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Spotify OAuth 2.0 PKCE callback receiver inside System Intelligence -->
+        <activity
+            android:name=".accounts.SpotifyOAuthRedirectActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="si-media"
+                    android:host="callback"
+                    android:pathPrefix="/spotify" />
             </intent-filter>
         </activity>
 

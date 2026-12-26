@@ -121,6 +121,8 @@ data class ProposedAction(
     val modelName: String = "",
     val status: ProposalStatus = ProposalStatus.PENDING,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = createdAtMs,
+    val syncKey: String = "",
 )
 
 data class IndexRunRecord(

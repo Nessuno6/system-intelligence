@@ -14,6 +14,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.nessuno6.systemintelligence.accounts.ConnectedAccountsManager
+import com.nessuno6.systemintelligence.accounts.ConnectedAccountsSnapshot
+import com.nessuno6.systemintelligence.accounts.YouTubeAuthOutcome
 import com.nessuno6.systemintelligence.backup.BackupPassphraseStore
 import com.nessuno6.systemintelligence.backup.CloudBackupStorageBreakdown
 import com.nessuno6.systemintelligence.backup.DriveAuthOutcome
@@ -157,6 +160,11 @@ data class MainUiState(
     val isRestoringCloudBackup: Boolean = false,
     val cloudBackupMessage: String = "",
     val pendingDriveConsent: PendingIntent? = null,
+    // Connected Accounts (YouTube + Spotify)
+    val connectedAccounts: ConnectedAccountsSnapshot = ConnectedAccountsSnapshot(),
+    val connectedAccountsMessage: String = "",
+    val isSyncingYouTube: Boolean = false,
+    val pendingYouTubeConsent: PendingIntent? = null,
 )
 
 class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
@@ -194,6 +202,14 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             LocalLlmManager.state.collect { llm ->
                 _state.update { it.copy(localLlm = llm) }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            IndexDatabase.proposalsChangedVersion.collect { version ->
+                if (version > 0L) {
+                    val updated = db.getProposedActions(limit = 100)
+                    _state.update { it.copy(proposals = updated) }
+                }
             }
         }
         LocalLlmManager.refreshState(ctx)
@@ -241,6 +257,8 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                     cloudBackupLastMs = prefs.cloudBackupLastMs,
                     cloudBackupSummary = prefs.cloudBackupSummary,
                     cloudBackupRemoteBytes = prefs.cloudBackupRemoteBytes,
+                    connectedAccounts = ConnectedAccountsManager.snapshot(ctx),
+                    connectedAccountsMessage = ConnectedAccountsManager.lastBanner.value.ifBlank { it.connectedAccountsMessage },
                     estimate = estimate,
                     recentRuns = runs,
                     clientApps = clients,
@@ -849,6 +867,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     fun approveProposal(action: ProposedAction) {
         viewModelScope.launch(Dispatchers.IO) {
             db.updateProposalStatus(action.id, ProposalStatus.APPROVED)
+            IndexedFilesProvider.notifyProposalsChanged(ctx)
             val updated = db.getProposedActions(limit = 100)
             _state.update { it.copy(proposals = updated) }
         }
@@ -961,6 +980,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     fun rejectProposal(action: ProposedAction) {
         viewModelScope.launch(Dispatchers.IO) {
             db.updateProposalStatus(action.id, ProposalStatus.REJECTED)
+            IndexedFilesProvider.notifyProposalsChanged(ctx)
             val updated = db.getProposedActions(limit = 100)
             _state.update { it.copy(proposals = updated) }
         }
@@ -969,6 +989,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteProposal(action: ProposedAction) {
         viewModelScope.launch(Dispatchers.IO) {
             db.deleteProposedAction(action.id)
+            IndexedFilesProvider.notifyProposalsChanged(ctx)
             val updated = db.getProposedActions(limit = 100)
             _state.update { it.copy(proposals = updated) }
         }
@@ -1306,6 +1327,164 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    // ── Connected Accounts (YouTube & Spotify) ───────────────────────
+
+    fun consumePendingYouTubeConsent() {
+        _state.update { it.copy(pendingYouTubeConsent = null) }
+    }
+
+    fun signInYouTubeAccount() {
+        viewModelScope.launch {
+            _state.update { it.copy(isSyncingYouTube = true, connectedAccountsMessage = "Connecting to YouTube…") }
+            when (val auth = ConnectedAccountsManager.authorizeYouTubeGoogle(ctx)) {
+                is YouTubeAuthOutcome.Authorized -> {
+                    syncYouTubeWithToken(auth.accessToken)
+                }
+                is YouTubeAuthOutcome.NeedsConsent -> {
+                    _state.update {
+                        it.copy(
+                            isSyncingYouTube = false,
+                            pendingYouTubeConsent = auth.pendingIntent,
+                        )
+                    }
+                }
+                is YouTubeAuthOutcome.Error -> {
+                    _state.update {
+                        it.copy(
+                            isSyncingYouTube = false,
+                            connectedAccountsMessage = "Error: ${auth.message}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onYouTubeConsentResult(data: Intent?) {
+        ConnectedAccountsManager.parseYouTubeConsentResult(ctx, data).fold(
+            onSuccess = { token ->
+                viewModelScope.launch { syncYouTubeWithToken(token) }
+            },
+            onFailure = { err ->
+                _state.update {
+                    it.copy(
+                        isSyncingYouTube = false,
+                        connectedAccountsMessage = "Error: ${err.message ?: "YouTube sign-in cancelled"}",
+                    )
+                }
+            },
+        )
+    }
+
+    private suspend fun syncYouTubeWithToken(token: String) {
+        _state.update { it.copy(isSyncingYouTube = true, connectedAccountsMessage = "Syncing YouTube subscriptions…") }
+        ConnectedAccountsManager.syncYouTubeSubscriptionsWithToken(ctx, token).fold(
+            onSuccess = { (title, count) ->
+                val msg = "Connected to YouTube${if (title.isNotBlank()) " ($title)" else ""} · synced $count subscriptions"
+                ConnectedAccountsManager.setBanner(msg)
+                _state.update {
+                    it.copy(
+                        isSyncingYouTube = false,
+                        connectedAccounts = ConnectedAccountsManager.snapshot(ctx),
+                        connectedAccountsMessage = msg,
+                    )
+                }
+            },
+            onFailure = { err ->
+                val msg = "Error: ${err.message ?: "YouTube sync failed"}"
+                _state.update {
+                    it.copy(
+                        isSyncingYouTube = false,
+                        connectedAccountsMessage = msg,
+                    )
+                }
+            },
+        )
+    }
+
+    fun disconnectYouTubeAccount() {
+        ConnectedAccountsManager.disconnectYouTube(ctx)
+        ConnectedAccountsManager.setBanner("")
+        _state.update {
+            it.copy(
+                connectedAccounts = ConnectedAccountsManager.snapshot(ctx),
+                connectedAccountsMessage = "Disconnected YouTube account",
+            )
+        }
+    }
+
+    fun addYouTubeChannel(rawInput: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isSyncingYouTube = true, connectedAccountsMessage = "Finding channel…") }
+            ConnectedAccountsManager.resolveAndAddYouTubeChannel(ctx, rawInput).fold(
+                onSuccess = { ch ->
+                    _state.update {
+                        it.copy(
+                            isSyncingYouTube = false,
+                            connectedAccounts = ConnectedAccountsManager.snapshot(ctx),
+                            connectedAccountsMessage = "Following ${ch.title}",
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _state.update {
+                        it.copy(
+                            isSyncingYouTube = false,
+                            connectedAccountsMessage = "Error: ${err.message ?: "Channel not found"}",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun removeYouTubeChannel(channelId: String) {
+        ConnectedAccountsManager.removeYouTubeChannel(ctx, channelId)
+        _state.update { it.copy(connectedAccounts = ConnectedAccountsManager.snapshot(ctx)) }
+    }
+
+    fun setSpotifyClientId(clientId: String) {
+        ConnectedAccountsManager.setSpotifyClientId(ctx, clientId)
+        _state.update { it.copy(connectedAccounts = ConnectedAccountsManager.snapshot(ctx)) }
+    }
+
+    fun signInSpotifyAccount(activityContext: android.content.Context, clientId: String) {
+        ConnectedAccountsManager.startSpotifyOAuth(activityContext, clientId).onFailure { err ->
+            _state.update { it.copy(connectedAccountsMessage = "Error: ${err.message ?: "Unable to start Spotify login"}") }
+        }
+    }
+
+    fun disconnectSpotifyAccount() {
+        ConnectedAccountsManager.disconnectSpotify(ctx)
+        ConnectedAccountsManager.setBanner("")
+        _state.update {
+            it.copy(
+                connectedAccounts = ConnectedAccountsManager.snapshot(ctx),
+                connectedAccountsMessage = "Disconnected Spotify account",
+            )
+        }
+    }
+
+    fun addSpotifyArtist(artist: String) {
+        ConnectedAccountsManager.addSpotifyArtist(ctx, artist)
+        _state.update { it.copy(connectedAccounts = ConnectedAccountsManager.snapshot(ctx)) }
+    }
+
+    fun removeSpotifyArtist(artist: String) {
+        ConnectedAccountsManager.removeSpotifyArtist(ctx, artist)
+        _state.update { it.copy(connectedAccounts = ConnectedAccountsManager.snapshot(ctx)) }
+    }
+
+    fun addSpotifyPlaylist(url: String) {
+        ConnectedAccountsManager.addSpotifyPlaylist(ctx, url)
+        _state.update { it.copy(connectedAccounts = ConnectedAccountsManager.snapshot(ctx)) }
+    }
+
+    fun removeSpotifyPlaylist(url: String) {
+        ConnectedAccountsManager.removeSpotifyPlaylist(ctx, url)
+        _state.update { it.copy(connectedAccounts = ConnectedAccountsManager.snapshot(ctx)) }
     }
 
     override fun onCleared() {

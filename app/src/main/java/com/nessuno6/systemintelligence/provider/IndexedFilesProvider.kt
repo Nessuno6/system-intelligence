@@ -14,6 +14,7 @@ import android.util.Base64
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.nessuno6.systemintelligence.accounts.ConnectedAccountsManager
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
@@ -409,9 +410,32 @@ class IndexedFilesProvider : ContentProvider() {
                     kind = kind,
                     titleHint = title,
                 )
+                if (updated > 0) {
+                    notifyProposalsChanged(ctx)
+                }
                 Bundle().apply {
                     putBoolean("ok", true)
                     putInt("updated", updated)
+                }
+            }
+            METHOD_EXPORT_PROPOSALS_SYNC -> {
+                val limit = extras?.getInt("limit", 150) ?: 150
+                val (json, count) = db.exportProposalsSyncJson(limit = limit)
+                Bundle().apply {
+                    putString("json", json)
+                    putInt("count", count)
+                }
+            }
+            METHOD_IMPORT_PROPOSALS_SYNC -> {
+                val payload = arg ?: extras?.getString("json").orEmpty()
+                val peerId = extras?.getString("peer_id").orEmpty()
+                val peerName = extras?.getString("peer_name").orEmpty()
+                val res = db.importProposalsSyncJson(peerId = peerId, peerName = peerName, rawJson = payload)
+                Bundle().apply {
+                    putInt("received", res.received)
+                    putInt("inserted", res.inserted)
+                    putInt("updated", res.updated)
+                    putInt("deleted", res.deleted)
                 }
             }
             METHOD_EXPORT_INDEX_SYNC -> {
@@ -504,6 +528,41 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("embeddings_applied", stats.embeddingsApplied)
                     putInt("faces_applied", stats.facesApplied)
                     putInt("proposals_applied", stats.proposalsApplied)
+                }
+            }
+            METHOD_MEDIA_ACCOUNTS_STATUS -> {
+                val snap = ConnectedAccountsManager.snapshot(ctx)
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean("spotify_signed_in", snap.spotifySignedIn)
+                    putBoolean("spotify_personalized", snap.spotifyPersonalized)
+                    putString("spotify_display_name", snap.spotifyDisplayName)
+                    putString("spotify_status", snap.spotifyStatus())
+                    putBoolean("youtube_signed_in", snap.youtubeSignedIn)
+                    putBoolean("youtube_personalized", snap.youtubePersonalized)
+                    putString("youtube_channel_title", snap.youtubeChannelTitle)
+                    putInt("youtube_channel_count", snap.youtubeChannels.size)
+                    putString("youtube_status", snap.youtubeStatus())
+                    putString("summary", snap.settingsSummary())
+                }
+            }
+            METHOD_GET_SPOTIFY_PICK -> {
+                val hour = extras?.getInt("hour", java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY))
+                    ?: java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+                val pick = runBlocking { ConnectedAccountsManager.fetchPersonalizedSpotifyPick(ctx, hour) }
+                Bundle().apply {
+                    putBoolean("ok", pick != null)
+                    putString("json", pick?.toJson()?.toString().orEmpty())
+                }
+            }
+            METHOD_GET_YOUTUBE_PICKS -> {
+                val limit = (extras?.getInt("limit", 3) ?: 3).coerceIn(1, 6)
+                val picks = runBlocking { ConnectedAccountsManager.fetchPersonalizedYouTubePicks(ctx, limit) }
+                val arr = org.json.JSONArray().apply { picks.forEach { put(it.toJson()) } }
+                Bundle().apply {
+                    putBoolean("ok", picks.isNotEmpty())
+                    putString("json", arr.toString())
+                    putInt("count", picks.size)
                 }
             }
             METHOD_AI_CONFIG_STATUS -> {
@@ -857,13 +916,20 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_RUN_PEER_LLM_PROMPT = "run_peer_llm_prompt"
         const val METHOD_PROPOSE_ACTIONS = "propose_actions"
         const val METHOD_MARK_PROPOSAL_COMPLETED = "mark_proposal_completed"
+        const val METHOD_EXPORT_PROPOSALS_SYNC = "export_proposals_sync"
+        const val METHOD_IMPORT_PROPOSALS_SYNC = "import_proposals_sync"
         const val METHOD_AI_CONFIG_STATUS = "ai_config_status"
         const val METHOD_RUN_CLOUD_GEMINI = "run_cloud_gemini"
+        const val METHOD_MEDIA_ACCOUNTS_STATUS = "media_accounts_status"
+        const val METHOD_GET_SPOTIFY_PICK = "get_spotify_pick"
+        const val METHOD_GET_YOUTUBE_PICKS = "get_youtube_picks"
         const val ACTION_PEOPLE_CHANGED = "com.nessuno6.systemintelligence.ACTION_PEOPLE_CHANGED"
+        const val ACTION_PROPOSALS_CHANGED = "com.nessuno6.systemintelligence.ACTION_PROPOSALS_CHANGED"
         const val ACTION_NIGHTTIME_SYNC_READY = "com.nessuno6.systemintelligence.ACTION_NIGHTTIME_SYNC_READY"
         const val ACTION_REQUEST_PEER_OFFLOAD = "com.nessuno6.systemintelligence.ACTION_REQUEST_PEER_OFFLOAD"
         const val ACTION_OPEN_AI_SETTINGS = "com.nessuno6.systemintelligence.ACTION_OPEN_AI_SETTINGS"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
+        private const val BES_INTELLIGENCE_PLUGIN_PACKAGE = "com.deangelis.betterecosystemservices.plugin.intelligence"
         private val BES_DEVICES_URI: Uri = Uri.parse("content://com.deangelis.betterecosystemservices.devices")
 
         private fun sendBesBroadcastIfApproved(context: android.content.Context, action: String) {
@@ -871,12 +937,15 @@ class IndexedFilesProvider : ContentProvider() {
             val prefs = IndexPreferences(appCtx)
             if (prefs.lockExternalAccess) return
             val db = IndexDatabase.getInstance(appCtx)
-            if (!db.isClientAllowed(BES_PACKAGE)) return
-            runCatching {
-                val intent = android.content.Intent(action).apply {
-                    setPackage(BES_PACKAGE)
+            val besApproved = db.isClientAllowed(BES_INTELLIGENCE_PLUGIN_PACKAGE) || db.isClientAllowed(BES_PACKAGE)
+            if (!besApproved) return
+            for (pkg in listOf(BES_PACKAGE, BES_INTELLIGENCE_PLUGIN_PACKAGE)) {
+                runCatching {
+                    val intent = android.content.Intent(action).apply {
+                        setPackage(pkg)
+                    }
+                    appCtx.sendBroadcast(intent)
                 }
-                appCtx.sendBroadcast(intent)
             }
         }
 
@@ -886,6 +955,14 @@ class IndexedFilesProvider : ContentProvider() {
          */
         fun notifyPeopleChanged(context: android.content.Context) {
             sendBesBroadcastIfApproved(context, ACTION_PEOPLE_CHANGED)
+        }
+
+        /**
+         * Notifies Better Ecosystem Services (only if explicitly approved in Privacy) that proposed
+         * actions changed (created, approved, dismissed, or deleted) so paired devices sync immediately.
+         */
+        fun notifyProposalsChanged(context: android.content.Context) {
+            sendBesBroadcastIfApproved(context, ACTION_PROPOSALS_CHANGED)
         }
 
         /**

@@ -140,7 +140,8 @@ object PeerOffloadAnalyzer {
                 put(
                     "needs_proposals",
                     item.type in setOf(IndexedType.NOTIFICATION, IndexedType.FILE, IndexedType.PHOTO) &&
-                        item.bodyText.length >= 24,
+                        item.bodyText.length >= 24 &&
+                        !QwenActionAnalyzer.isNonActionableNoiseItem(item),
                 )
             }
             var imgBytesLen = 0
@@ -500,24 +501,38 @@ object PeerOffloadAnalyzer {
             if (propArr != null) {
                 for (pIdx in 0 until propArr.length()) {
                     val pObj = propArr.optJSONObject(pIdx) ?: continue
-                    val pTitle = pObj.optString("title").trim()
-                    if (pTitle.length < 3) continue
-                    if (db.hasProposalForSourceAndTitle(itemId, pTitle)) continue
+                    val rawProp = RawProposal(
+                        kind = pObj.optString("kind", "REMINDER"),
+                        title = pObj.optString("title").trim(),
+                        notes = pObj.optString("notes").trim(),
+                        dateTime = pObj.optString("date_time").trim(),
+                        location = pObj.optString("location").trim(),
+                    )
+                    if (QwenActionAnalyzer.isNoisyOrInvalidProposal(rawProp)) continue
+                    val pTitle = rawProp.title
+                    val kind = ProposedActionKind.fromKey(rawProp.kind)
+                    if (db.hasProposalForSourceAndTitle(itemId, pTitle, kind = kind, dateTimeLabel = rawProp.dateTime)) {
+                        continue
+                    }
                     val startMs = pObj.optLong("start_epoch_ms", 0L)
                     val endMs = if (startMs > 0L) startMs + 3_600_000L else 0L
+                    val now = System.currentTimeMillis()
                     db.insertProposedAction(
                         ProposedAction(
-                            kind = ProposedActionKind.fromKey(pObj.optString("kind")),
+                            kind = kind,
                             title = pTitle,
-                            notes = pObj.optString("notes").trim(),
-                            dateTimeLabel = pObj.optString("date_time").trim(),
+                            notes = rawProp.notes,
+                            dateTimeLabel = rawProp.dateTime,
                             startEpochMs = startMs,
                             endEpochMs = endMs,
-                            location = pObj.optString("location").trim(),
+                            location = rawProp.location,
                             sourceItemId = itemId,
                             sourceTitle = existingItem.title,
                             modelName = "$propModel (via $workerPeerName)",
                             status = ProposalStatus.PENDING,
+                            createdAtMs = now,
+                            updatedAtMs = now,
+                            syncKey = IndexDatabase.computeProposalSyncKey(kind, pTitle, rawProp.dateTime),
                         ),
                     )
                     proposalsApplied++
@@ -525,6 +540,10 @@ object PeerOffloadAnalyzer {
             }
 
             updatedItems++
+        }
+
+        if (proposalsApplied > 0) {
+            com.nessuno6.systemintelligence.provider.IndexedFilesProvider.notifyProposalsChanged(appCtx)
         }
 
         if (updatedItems > 0) {
@@ -560,18 +579,17 @@ object PeerOffloadAnalyzer {
         subtitle: String,
         bodyText: String,
     ): Pair<JSONArray, String> {
-        val today = SimpleDateFormat("yyyy-MM-dd (EEEE)", Locale.US).format(Date())
-        val systemInstruction = """
-            Extract actionable Calendar events and Reminders. Return ONLY valid JSON.
-            Schema: {"proposals":[{"kind":"CALENDAR"|"REMINDER","title":"...","notes":"...","dateTime":"YYYY-MM-DD HH:mm","location":"..."}]}
-            If nothing is actionable, return {"proposals":[]}.
-        """.trimIndent()
-        val prompt = buildString {
-            appendLine("Today: $today")
+        val content = buildString {
             appendLine("Title: $title")
             if (subtitle.isNotBlank()) appendLine("Info: $subtitle")
             appendLine("Content: ${bodyText.take(1200)}")
         }
+        if (QwenActionAnalyzer.isNonActionableNoiseText(content)) {
+            return JSONArray() to ""
+        }
+        val today = SimpleDateFormat("yyyy-MM-dd (EEEE)", Locale.US).format(Date())
+        val systemInstruction = QwenActionAnalyzer.buildActionSystemInstruction()
+        val prompt = QwenActionAnalyzer.buildActionUserPrompt(today = today, text = content)
         val (reply, modelName) = QwenActionAnalyzer.runInference(
             context = context,
             systemInstruction = systemInstruction,
@@ -579,40 +597,28 @@ object PeerOffloadAnalyzer {
             mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
         ).getOrElse { return JSONArray() to "" }
 
-        val cleaned = reply.replace(Regex("<think>[\\s\\S]*?</think>"), "").trim()
-        val start = cleaned.indexOf('{')
-        val end = cleaned.lastIndexOf('}')
-        if (start < 0 || end <= start) return JSONArray() to modelName
-        val parsedObj = runCatching { JSONObject(cleaned.substring(start, end + 1)) }.getOrNull()
-            ?: return JSONArray() to modelName
-        val rawArr = parsedObj.optJSONArray("proposals") ?: return JSONArray() to modelName
+        val parsed = QwenActionAnalyzer.parseProposals(reply)
+        val seenKeys = HashSet<String>()
         val out = JSONArray()
-        for (i in 0 until rawArr.length()) {
-            val p = rawArr.optJSONObject(i) ?: continue
-            val pTitle = p.optString("title").trim()
-            if (pTitle.length < 3) continue
-            val dtStr = p.optString("dateTime").trim()
-            val startMs = parseDateTimeMs(dtStr)
+        for (raw in parsed) {
+            if (QwenActionAnalyzer.isNoisyOrInvalidProposal(raw)) continue
+            val pTitle = raw.title.trim()
+            val kind = ProposedActionKind.fromKey(raw.kind)
+            val dtStr = raw.dateTime.trim()
+            val key = IndexDatabase.computeProposalSyncKey(kind, pTitle, dtStr)
+            if (!seenKeys.add(key)) continue
+            val startMs = QwenActionAnalyzer.parseDateTimeMs(dtStr)
             out.put(
                 JSONObject()
-                    .put("kind", p.optString("kind", "REMINDER"))
+                    .put("kind", kind.key)
                     .put("title", pTitle)
-                    .put("notes", p.optString("notes").trim())
+                    .put("notes", raw.notes.trim())
                     .put("date_time", dtStr)
                     .put("start_epoch_ms", startMs)
-                    .put("location", p.optString("location").trim()),
+                    .put("location", raw.location.trim()),
             )
         }
         return out to modelName
-    }
-
-    private fun parseDateTimeMs(raw: String): Long {
-        if (raw.isBlank()) return 0L
-        for (fmt in listOf("yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd")) {
-            val parsed = runCatching { SimpleDateFormat(fmt, Locale.US).parse(raw)?.time }.getOrNull()
-            if (parsed != null) return parsed
-        }
-        return 0L
     }
 
     private fun encodeDownscaledPhotoBase64(context: Context, uriStr: String): String? = runCatching {
