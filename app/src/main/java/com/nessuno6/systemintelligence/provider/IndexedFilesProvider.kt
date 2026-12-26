@@ -25,9 +25,11 @@ import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import com.nessuno6.systemintelligence.npu.CloudGeminiBroker
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
+import com.nessuno6.systemintelligence.npu.NudgeNanoNetEngine
 import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
+import com.nessuno6.systemintelligence.npu.WritingAssistEngine
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
@@ -107,6 +109,43 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("matched", res.matched)
                     putInt("created", res.created)
                     putInt("merged", res.merged)
+                }
+            }
+            METHOD_CLASSIFY_NUDGE -> {
+                val text = arg ?: extras?.getString("text").orEmpty()
+                val res = NudgeNanoNetEngine.classify(ctx, text)
+                Bundle().apply {
+                    putBoolean("ok", res != null)
+                    putFloatArray("scores", res?.scores ?: FloatArray(0))
+                    putLong("latency_us", res?.latencyMicros ?: 0L)
+                    putInt("param_count", res?.paramCount ?: 0)
+                    putInt("size_bytes", res?.sizeBytes ?: 0)
+                    putString("model_name", NudgeNanoNetEngine.MODEL_NAME)
+                }
+            }
+            METHOD_WRITING_ASSIST -> {
+                val mode = WritingAssistEngine.Mode.fromKey(extras?.getString("mode"))
+                val text = arg ?: extras?.getString("text").orEmpty()
+                val tone = extras?.getString("tone").orEmpty().ifBlank { "Casual" }
+                val length = extras?.getString("length").orEmpty().ifBlank { "Medium" }
+                val allowPeer = extras?.getBoolean("allow_peer_offload", true) ?: true
+                val allowInternet = extras?.getBoolean("allow_internet_offload", true) ?: true
+                val res = runBlocking {
+                    WritingAssistEngine.run(
+                        context = ctx,
+                        mode = mode,
+                        text = text,
+                        tone = tone,
+                        length = length,
+                        allowPeerOffload = allowPeer,
+                        allowInternetOffload = allowInternet,
+                    )
+                }
+                Bundle().apply {
+                    putBoolean("ok", res.ok)
+                    putString("result", res.text)
+                    putString("engine", res.engine)
+                    putString("error", res.error)
                 }
             }
             METHOD_LOCAL_LLM_STATUS -> {
@@ -274,10 +313,11 @@ class IndexedFilesProvider : ContentProvider() {
                 }
 
                 val result = runBlocking {
-                    // OCR-first text pipeline: always analyze extracted OCR text with the text LLM
-                    // (Qwen 3.5 4B when downloaded, falling back to text-only AICore Gemini Nano).
-                    // Only invoke AICore multimodal image understanding when OCR found no text at all.
-                    if (hasQwen) {
+                    // Protect phone RAM & responsiveness: on unplugged daytime calls (!preferOvernight),
+                    // ALWAYS run lightweight AICore (Gemini Nano) first instead of loading 5 GB Qwen 3.5 4B.
+                    // Only load local Qwen 3.5 4B when actively charging or explicitly requested for overnight mode.
+                    val allowHeavyLocalQwen = hasQwen && (preferOvernight || NighttimeScheduler.isCharging(ctx))
+                    if (allowHeavyLocalQwen) {
                         val qwenRes = QwenActionAnalyzer.runInference(
                             context = ctx,
                             systemInstruction = system,
@@ -318,16 +358,19 @@ class IndexedFilesProvider : ContentProvider() {
                                 if (multi.isSuccess) {
                                     Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
                                 } else {
-                                    QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                                    AiCorePromptEngine.generate(system, enrichedPrompt, maxOutputTokens = 512)
+                                        .map { it to "Gemini Nano (AICore)" }
                                 }
                             } finally {
                                 if (!bmp.isRecycled) bmp.recycle()
                             }
                         } else {
-                            QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                            AiCorePromptEngine.generate(system, enrichedPrompt, maxOutputTokens = 512)
+                                .map { it to "Gemini Nano (AICore)" }
                         }
                     } else {
-                        QwenActionAnalyzer.runInference(ctx, system, enrichedPrompt, mode)
+                        AiCorePromptEngine.generate(system, enrichedPrompt, maxOutputTokens = 512)
+                            .map { it to "Gemini Nano (AICore)" }
                     }
                 }
                 val pair = result.getOrNull()
@@ -961,6 +1004,8 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_EXPORT_RAW_OFFLOAD = "export_raw_for_offload"
         const val METHOD_ANALYZE_OFFLOAD_BATCH = "analyze_offload_batch"
         const val METHOD_APPLY_OFFLOAD_RESULT = "apply_offload_result"
+        const val METHOD_CLASSIFY_NUDGE = "classify_nudge"
+        const val METHOD_WRITING_ASSIST = "writing_assist"
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_TRANSCRIBE_AUDIO = "transcribe_audio"
         const val METHOD_RUN_LOCAL_LLM = "run_local_llm"
