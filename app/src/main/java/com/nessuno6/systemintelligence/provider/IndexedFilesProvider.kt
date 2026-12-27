@@ -27,6 +27,7 @@ import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NudgeNanoNetEngine
 import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
+import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
 import com.nessuno6.systemintelligence.npu.WritingAssistEngine
@@ -209,17 +210,16 @@ class IndexedFilesProvider : ContentProvider() {
 
                 var extractedOcr = ""
                 var extractedTag = "ocr"
-                val hasQwen = LocalLlmManager.activeDownloadedSpec(ctx) != null
+                var imageJpegBytes: ByteArray? = null
+                val hasLocalVlm = LocalLlmManager.activeDownloadedSpec(ctx) != null
                 if (mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
-                    val ocrBmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1280)
-                    if (ocrBmp != null) {
-                        try {
-                            extractedOcr = runBlocking { runOnDeviceOcr(ocrBmp) }
-                        } finally {
-                            // Free bitmap immediately before any LLM step so we hold zero extra RAM
-                            if (!ocrBmp.isRecycled) ocrBmp.recycle()
-                        }
+                    val mediaUri = Uri.parse(mediaUriStr)
+                    // 1. High-resolution tiled PP-OCRv5 ONNX (up to 2400px, auto-downloads 12.7 MB on first use)
+                    extractedOcr = runBlocking {
+                        PpOcrV5Engine.extractTextFromUri(ctx, mediaUri, allowAutoDownload = true, maxChars = 4500)
                     }
+                    // 2. Crisp JPEG for native multimodal Vision models (Gemma 4 E4B / peer VLM / AICore)
+                    imageJpegBytes = encodeDownscaledJpegBytes(ctx, mediaUri, maxSide = 1280, quality = 85)
                 } else if (mediaUriStr != null && mediaKind.equals("audio", ignoreCase = true)) {
                     extractedTag = "transcript"
                     val whisperRes = runBlocking {
@@ -264,21 +264,20 @@ class IndexedFilesProvider : ContentProvider() {
                     prompt
                 }
 
-                // On-demand peer offload path: sends ONLY lightweight OCR text (~1-3 KB) to a
-                // charging paired device via Better Ecosystem Services (Wi-Fi or 5G CloudSync),
-                // or a downscaled JPEG only when OCR found no text at all.
+                // On-demand peer offload path: sends BOTH the high-res OCR text AND the crisp JPEG
+                // so the paired tablet (Gemma 4 E4B Vision) or desktop PC VLM actually sees the image.
                 if (preferPeerOffload) {
-                    val imageB64 = if (extractedOcr.isBlank() && mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
-                        encodeDownscaledJpegBase64(ctx, Uri.parse(mediaUriStr), maxSide = 1024, quality = 78)
-                    } else {
-                        null
-                    }
+                    val targetPeerId = extras?.getString("target_peer_id").orEmpty().trim()
+                    val peerRequireCharging = extras?.getBoolean("peer_require_charging", true) ?: true
+                    val imageB64 = imageJpegBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
                     val peerBundle = callBesPeerLlm(
                         ctx = ctx,
                         system = system,
                         prompt = enrichedPrompt,
                         imageJpegB64 = imageB64,
                         allowInternet = allowInternetOffload,
+                        targetPeerId = targetPeerId,
+                        requireCharging = peerRequireCharging,
                     )
                     if (peerBundle != null && peerBundle.getBoolean("ok", false)) {
                         val peerName = peerBundle.getString("peer_name").orEmpty().ifBlank { "Paired device" }
@@ -313,21 +312,21 @@ class IndexedFilesProvider : ContentProvider() {
                 }
 
                 val result = runBlocking {
-                    // Protect phone RAM & responsiveness: on unplugged daytime calls (!preferOvernight),
-                    // ALWAYS run lightweight AICore (Gemini Nano) first instead of loading 5 GB Qwen 3.5 4B.
-                    // Only load local Qwen 3.5 4B when actively charging or explicitly requested for overnight mode.
-                    val allowHeavyLocalQwen = hasQwen && (preferOvernight || NighttimeScheduler.isCharging(ctx))
-                    if (allowHeavyLocalQwen) {
-                        val qwenRes = QwenActionAnalyzer.runInference(
+                    // Use downloaded multimodal Gemma 4 E4B (Vision + Text) whenever requested or charging;
+                    // pass BOTH the image JPEG and high-res OCR text so the model sees visual layout + exact text.
+                    val allowLocalVlm = hasLocalVlm && (preferOvernight || NighttimeScheduler.isCharging(ctx))
+                    if (allowLocalVlm) {
+                        val vlmRes = QwenActionAnalyzer.runInference(
                             context = ctx,
                             systemInstruction = system,
                             prompt = enrichedPrompt,
                             mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                            imageJpegBytes = imageJpegBytes,
                         )
-                        if (qwenRes.isSuccess) {
-                            qwenRes
-                        } else if (extractedOcr.isBlank() && mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
-                            val fallbackBmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1024)
+                        if (vlmRes.isSuccess) {
+                            vlmRes
+                        } else if (imageJpegBytes != null) {
+                            val fallbackBmp = BitmapFactory.decodeByteArray(imageJpegBytes, 0, imageJpegBytes.size)
                             if (fallbackBmp != null) {
                                 try {
                                     AiCorePromptEngine.generateWithImage(
@@ -340,13 +339,13 @@ class IndexedFilesProvider : ContentProvider() {
                                     if (!fallbackBmp.isRecycled) fallbackBmp.recycle()
                                 }
                             } else {
-                                qwenRes
+                                vlmRes
                             }
                         } else {
-                            qwenRes
+                            vlmRes
                         }
-                    } else if (extractedOcr.isBlank() && mediaUriStr != null && mediaKind.equals("image", ignoreCase = true)) {
-                        val bmp = decodeScaledBitmap(ctx, Uri.parse(mediaUriStr), maxSide = 1024)
+                    } else if (imageJpegBytes != null) {
+                        val bmp = BitmapFactory.decodeByteArray(imageJpegBytes, 0, imageJpegBytes.size)
                         if (bmp != null) {
                             try {
                                 val multi = AiCorePromptEngine.generateWithImage(
@@ -407,6 +406,7 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("peer_battery", besRes?.getInt("peer_battery", 0) ?: 0)
                     putBoolean("peer_llm_ready", besRes?.getBoolean("peer_llm_ready", false) == true)
                     putBoolean("local_charging", NighttimeScheduler.isCharging(ctx))
+                    putString("peers_json", besRes?.getString("peers_json").orEmpty().ifBlank { "[]" })
                 }
             }
             METHOD_RUN_PEER_LLM_PROMPT -> {
@@ -423,10 +423,26 @@ class IndexedFilesProvider : ContentProvider() {
                     }
                 } else {
                     val result = runBlocking {
-                        if (imageB64 != null) {
+                        val imageBytes = imageB64?.let {
+                            runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
+                        }
+                        // Prefer local multimodal Gemma 4 E4B Vision first when downloaded on this peer
+                        val localSpec = LocalLlmManager.activeDownloadedSpec(ctx)
+                        if (localSpec != null) {
+                            val vlmRes = QwenActionAnalyzer.runInference(
+                                context = ctx,
+                                systemInstruction = system,
+                                prompt = prompt,
+                                mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                                imageJpegBytes = imageBytes,
+                            )
+                            if (vlmRes.isSuccess) {
+                                return@runBlocking vlmRes
+                            }
+                        }
+                        if (imageBytes != null) {
                             val bmp = runCatching {
-                                val bytes = Base64.decode(imageB64, Base64.DEFAULT)
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
                             }.getOrNull()
                             if (bmp != null) {
                                 try {
@@ -437,34 +453,19 @@ class IndexedFilesProvider : ContentProvider() {
                                         maxOutputTokens = 512,
                                     )
                                     if (multi.isSuccess) {
-                                        Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
-                                    } else {
-                                        QwenActionAnalyzer.runInference(
-                                            context = ctx,
-                                            systemInstruction = system,
-                                            prompt = prompt,
-                                            mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
-                                        )
+                                        return@runBlocking Result.success(multi.getOrThrow() to "Gemini Nano (AICore)")
                                     }
                                 } finally {
                                     if (!bmp.isRecycled) bmp.recycle()
                                 }
-                            } else {
-                                QwenActionAnalyzer.runInference(
-                                    context = ctx,
-                                    systemInstruction = system,
-                                    prompt = prompt,
-                                    mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
-                                )
                             }
-                        } else {
-                            QwenActionAnalyzer.runInference(
-                                context = ctx,
-                                systemInstruction = system,
-                                prompt = prompt,
-                                mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
-                            )
                         }
+                        QwenActionAnalyzer.runInference(
+                            context = ctx,
+                            systemInstruction = system,
+                            prompt = prompt,
+                            mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                        )
                     }
                     val pair = result.getOrNull()
                     Bundle().apply {
@@ -940,22 +941,32 @@ class IndexedFilesProvider : ContentProvider() {
         true
     }.getOrDefault(false)
 
+    private fun encodeDownscaledJpegBytes(
+        ctx: android.content.Context,
+        uri: Uri,
+        maxSide: Int = 1280,
+        quality: Int = 85,
+    ): ByteArray? {
+        val bmp = decodeScaledBitmap(ctx, uri, maxSide = maxSide) ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            out.toByteArray()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }
+
     private fun encodeDownscaledJpegBase64(
         ctx: android.content.Context,
         uri: Uri,
         maxSide: Int = 1024,
         quality: Int = 78,
     ): String? {
-        val bmp = decodeScaledBitmap(ctx, uri, maxSide = maxSide) ?: return null
-        return try {
-            val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
-            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            if (!bmp.isRecycled) bmp.recycle()
-        }
+        val bytes = encodeDownscaledJpegBytes(ctx, uri, maxSide = maxSide, quality = quality) ?: return null
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
 
     private fun callBesPeerLlm(
@@ -964,6 +975,8 @@ class IndexedFilesProvider : ContentProvider() {
         prompt: String,
         imageJpegB64: String?,
         allowInternet: Boolean,
+        targetPeerId: String = "",
+        requireCharging: Boolean = true,
     ): Bundle? {
         if (!isPackageInstalled(ctx, BES_PACKAGE)) return null
         return runCatching {
@@ -971,7 +984,11 @@ class IndexedFilesProvider : ContentProvider() {
                 putString("system", system)
                 putString("prompt", prompt)
                 putBoolean("allow_internet", allowInternet)
+                putBoolean("require_charging", requireCharging)
                 putLong("timeout_ms", 70_000L)
+                if (targetPeerId.isNotBlank()) {
+                    putString("target_peer_id", targetPeerId)
+                }
                 if (!imageJpegB64.isNullOrBlank()) {
                     putString("image_jpeg_b64", imageJpegB64)
                 }

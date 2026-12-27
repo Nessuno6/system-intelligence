@@ -319,14 +319,20 @@ object QwenActionAnalyzer {
         systemInstruction: String,
         prompt: String,
         mode: ExecutionMode,
+        imageJpegBytes: ByteArray? = null,
     ): Result<Pair<String, String>> {
         val overnightSpec = LocalLlmManager.activeDownloadedSpec(context)
         return when (mode) {
             ExecutionMode.ON_DEMAND -> {
                 if (overnightSpec != null) {
-                    val qwen = LocalLlmManager.runPrompt(context, systemInstruction, prompt)
-                    if (qwen.isSuccess) {
-                        return Result.success(qwen.getOrThrow() to overnightSpec.name)
+                    val local = LocalLlmManager.runPromptWithImage(
+                        context = context,
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        imageJpegBytes = imageJpegBytes,
+                    )
+                    if (local.isSuccess) {
+                        return Result.success(local.getOrThrow() to overnightSpec.name)
                     }
                 }
                 val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
@@ -335,15 +341,20 @@ object QwenActionAnalyzer {
                 } else {
                     Result.failure(
                         aiCore.exceptionOrNull()
-                            ?: IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
+                            ?: IllegalStateException("Download Gemma 4 E4B or enable AICore in Settings"),
                     )
                 }
             }
             ExecutionMode.OVERNIGHT -> {
                 if (overnightSpec != null) {
-                    val qwen = LocalLlmManager.runPrompt(context, systemInstruction, prompt)
-                    if (qwen.isSuccess) {
-                        return Result.success(qwen.getOrThrow() to overnightSpec.name)
+                    val local = LocalLlmManager.runPromptWithImage(
+                        context = context,
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        imageJpegBytes = imageJpegBytes,
+                    )
+                    if (local.isSuccess) {
+                        return Result.success(local.getOrThrow() to overnightSpec.name)
                     }
                 }
                 val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
@@ -351,7 +362,7 @@ object QwenActionAnalyzer {
                     Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
                 } else {
                     Result.failure(
-                        IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
+                        IllegalStateException("Download Gemma 4 E4B or enable AICore in Settings"),
                     )
                 }
             }

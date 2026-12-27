@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.ModelDownloadService
+import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import com.nessuno6.systemintelligence.updater.GitHubUpdater
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 
@@ -16,6 +17,7 @@ class SystemIntelligenceApp : Application() {
         NighttimeScheduler.scheduleNighttimeIndexing(this)
         GitHubUpdater.scheduleDailyUpdateCheck(this)
         LocalLlmManager.cleanupLegacyOversizedModels(this)
+        PpOcrV5Engine.cleanupUnusedModels(this)
     }
 
     override fun onTrimMemory(level: Int) {

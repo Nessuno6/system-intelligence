@@ -18,6 +18,7 @@ import com.nessuno6.systemintelligence.data.IndexedItem
 import com.nessuno6.systemintelligence.data.IndexedType
 import com.nessuno6.systemintelligence.npu.ArcFaceEngine
 import com.nessuno6.systemintelligence.npu.MobileFaceNetEngine
+import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -136,7 +137,7 @@ class PhotoVideoIndexer(
                             try {
                                 if (recognizer != null) {
                                     ocrText = runCatching {
-                                        recognizer.process(InputImage.fromBitmap(bmp, 0)).await().text.trim().take(2000)
+                                        PpOcrV5Engine.extractTextFromBitmap(context, bmp, maxChars = 2500)
                                     }.getOrDefault("")
                                 }
                                 if (faceIndexer != null) {

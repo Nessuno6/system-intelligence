@@ -253,10 +253,10 @@ object PeerOffloadAnalyzer {
                         }.getOrNull()
                     }
 
-                    // 1. Ephemeral in-RAM OCR on peer's photo
+                    // 1. Ephemeral in-RAM OCR on peer's photo (PP-OCRv5 ONNX + high-res ML Kit fallback)
                     if (bitmap != null && needsOcr) {
                         val ocr = runCatching {
-                            ocrClient.process(InputImage.fromBitmap(bitmap, 0)).await().text.trim().take(2000)
+                            PpOcrV5Engine.extractTextFromBitmap(appCtx, bitmap, maxChars = 2500)
                         }.getOrDefault("")
                         if (ocr.isNotBlank()) {
                             resObj.put("ocr_text", ocr)

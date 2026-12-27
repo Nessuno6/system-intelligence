@@ -247,7 +247,7 @@ class IndexPreferences(context: Context) {
         set(value) = prefs.edit().putBoolean("avatars_uprighted_v3", value).apply()
 
     var selectedLocalLlmId: String
-        get() = prefs.getString("selected_local_llm_id", "qwen-3.5-4b-int4").orEmpty().ifBlank { "qwen-3.5-4b-int4" }
+        get() = prefs.getString("selected_local_llm_id", "gemma-4-e4b-it").orEmpty().ifBlank { "gemma-4-e4b-it" }
         set(value) = prefs.edit().putString("selected_local_llm_id", value).apply()
 
     var localLlmUseGpu: Boolean

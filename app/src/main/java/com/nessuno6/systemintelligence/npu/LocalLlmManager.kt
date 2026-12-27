@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -39,13 +40,14 @@ data class LocalLlmSpec(
     val repo: String,
     val approxSizeLabel: String,
     val minBytes: Long,
+    val supportsVision: Boolean = false,
 ) {
     val downloadUrl: String
         get() = "https://huggingface.co/$repo/resolve/main/$fileName"
 }
 
 data class LocalLlmUiState(
-    val selectedModelId: String = "qwen-3.5-4b-int4",
+    val selectedModelId: String = "gemma-4-e4b-it",
     val useGpu: Boolean = true,
     val downloadedIds: Set<String> = emptySet(),
     val downloadingModelId: String? = null,
@@ -58,17 +60,18 @@ data class LocalLlmUiState(
  * Application-scoped LiteRT-LM runtime for System Intelligence.
  * Owns a single background thread executor for Engine + Conversation lifecycle,
  * handles in-app `.litertlm` downloads into `filesDir/llm/`, and serves cross-app
- * text-only inference requests (after on-device OCR) from authorized clients such as My Collection.
+ * multimodal (Vision + Text) and text-only inference requests from authorized clients such as My Collection.
  */
 object LocalLlmManager {
 
     val OVERNIGHT_MODEL = LocalLlmSpec(
-        id = "qwen-3.5-4b-int4",
-        name = "Qwen 3.5 4B",
-        fileName = "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
-        repo = "litert-community/Qwen3.5-4B",
-        approxSizeLabel = "2.5 GB",
-        minBytes = 2_400_000_000L,
+        id = "gemma-4-e4b-it",
+        name = "Gemma 4 E4B (Vision + Text)",
+        fileName = "gemma-4-E4B-it.litertlm",
+        repo = "litert-community/gemma-4-E4B-it-litert-lm",
+        approxSizeLabel = "3.5 GB",
+        minBytes = 3_300_000_000L,
+        supportsVision = true,
     )
 
     val CATALOG: List<LocalLlmSpec> = listOf(OVERNIGHT_MODEL)
@@ -76,6 +79,8 @@ object LocalLlmManager {
     private val LEGACY_OVERSIZED_FILES = listOf(
         "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
         "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm.part",
+        "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
+        "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm.part",
     )
 
     private val engineExecutor = Executors.newSingleThreadExecutor { r ->
@@ -88,6 +93,7 @@ object LocalLlmManager {
     private var engine: Engine? = null
     private var loadedPath: String? = null
     private var loadedModelId: String? = null
+    private var loadedWithVision: Boolean = false
     private var idleUnloadJob: Job? = null
     @Volatile
     private var activeInferenceCount: Int = 0
@@ -100,9 +106,9 @@ object LocalLlmManager {
     private const val IDLE_UNLOAD_MS = 45_000L
     private const val CHARGING_IDLE_UNLOAD_MS = 120_000L
     private const val TRIM_GRACE_MS = 15_000L
-    private const val MAX_NUM_TOKENS = 2048
-    private const val MAX_CACHE_FILE_BYTES = 1_200_000_000L
-    private const val MIN_FREE_RAM_MB = 2_400L
+    private const val MAX_NUM_TOKENS = 4096
+    private const val MAX_CACHE_FILE_BYTES = 1_500_000_000L
+    private const val MIN_FREE_RAM_MB = 2_000L
     private const val LARGE_MODEL_BYTES = 4_000_000_000L
     @Volatile
     private var activeConnection: HttpURLConnection? = null
@@ -148,18 +154,20 @@ object LocalLlmManager {
             if (cacheDir != null && cacheDir.exists()) {
                 cacheDir.listFiles()?.forEach { f ->
                     val name = f.name
-                    val isOld9bCache = name.contains("9B", ignoreCase = true) ||
+                    val isRetiredModelCache = name.contains("qwen", ignoreCase = true) ||
                         name.contains("9b", ignoreCase = true) ||
-                        name.contains("gemma", ignoreCase = true) ||
-                        name.contains("Qwen3-", ignoreCase = true)
+                        name.contains("4b_mixed", ignoreCase = true) ||
+                        name.contains("gemma3", ignoreCase = true) ||
+                        name.contains("gemma-3", ignoreCase = true) ||
+                        name.contains("gemma2", ignoreCase = true)
                     val isOrphanedLlmCache = !hasCurrentModel && (
                         name.contains("litert", ignoreCase = true) ||
                             name.contains("xnnpack", ignoreCase = true) ||
                             name.contains("opencl", ignoreCase = true) ||
-                            name.contains("qwen", ignoreCase = true) ||
+                            name.contains("gemma", ignoreCase = true) ||
                             f.length() > 50_000_000L
                         )
-                    if (isOld9bCache || isOrphanedLlmCache) {
+                    if (isRetiredModelCache || isOrphanedLlmCache) {
                         val sizeMb = f.walkTopDown().filter { it.isFile }.sumOf { it.length() } / (1024 * 1024)
                         Log.i(TAG, "Deleting stale LiteRT-LM cache ${f.name} (${sizeMb} MB)")
                         f.deleteRecursively()
@@ -401,6 +409,23 @@ object LocalLlmManager {
         context: Context,
         systemInstruction: String,
         prompt: String,
+    ): Result<String> = runPromptWithImage(
+        context = context,
+        systemInstruction = systemInstruction,
+        prompt = prompt,
+        imageJpegBytes = null,
+    )
+
+    /**
+     * Runs a structured prompt (optionally with an attached JPEG image for native Vision models
+     * like Gemma 4 E4B) against the active downloaded `.litertlm` model on the dedicated
+     * single-thread LiteRT-LM executor, and auto-unloads the model from RAM after inactivity.
+     */
+    suspend fun runPromptWithImage(
+        context: Context,
+        systemInstruction: String,
+        prompt: String,
+        imageJpegBytes: ByteArray? = null,
     ): Result<String> {
         idleUnloadJob?.cancel()
         idleUnloadJob = null
@@ -414,7 +439,8 @@ object LocalLlmManager {
                     val file = modelFile(appCtx, spec)
                     val prefs = IndexPreferences(appCtx)
 
-                    val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu)
+                    val wantVision = imageJpegBytes != null && imageJpegBytes.isNotEmpty() && spec.supportsVision
+                    val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu, wantVision)
                         ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
 
                     var conv: Conversation? = null
@@ -426,11 +452,21 @@ object LocalLlmManager {
                             ),
                         )
                         val sb = StringBuilder()
-                        conv.sendMessageAsync(prompt).collect { chunk ->
+                        val flow = if (wantVision && loadedWithVision && imageJpegBytes != null) {
+                            conv.sendMessageAsync(
+                                Contents.of(
+                                    Content.ImageBytes(imageJpegBytes),
+                                    Content.Text(prompt),
+                                ),
+                            )
+                        } else {
+                            conv.sendMessageAsync(prompt)
+                        }
+                        flow.collect { chunk ->
                             sb.append(chunk.toString())
                         }
                         val elapsed = SystemClock.elapsedRealtime() - startMs
-                        Log.i(TAG, "${spec.name} inference finished in ${elapsed}ms (${sb.length} chars)")
+                        Log.i(TAG, "${spec.name} (vision=${wantVision && loadedWithVision}) inference finished in ${elapsed}ms (${sb.length} chars)")
                         Result.success(sb.toString().trim())
                     } catch (ce: CancellationException) {
                         conv?.cancelProcess()
@@ -480,9 +516,10 @@ object LocalLlmManager {
         spec: LocalLlmSpec,
         modelPath: String,
         preferGpu: Boolean,
+        needVision: Boolean = false,
     ): Engine? {
-        if (engine != null && loadedPath == modelPath) {
-            Log.d(TAG, "Reusing warm engine for ${spec.name}")
+        if (engine != null && loadedPath == modelPath && (!needVision || loadedWithVision)) {
+            Log.d(TAG, "Reusing warm engine for ${spec.name} (vision=$loadedWithVision)")
             return engine
         }
         closeEngineLocked()
@@ -496,36 +533,55 @@ object LocalLlmManager {
             Log.w(TAG, "Skipping ${spec.name} init: low available RAM (${availBeforeMb}MB < ${MIN_FREE_RAM_MB}MB); falling back to AICore")
             return null
         }
-        Log.i(TAG, "Initializing ${spec.name} (preferGpu=$preferGpu, maxNumTokens=$MAX_NUM_TOKENS, availRam=${availBeforeMb}MB)")
+        Log.i(TAG, "Initializing ${spec.name} (preferGpu=$preferGpu, vision=$needVision, maxNumTokens=$MAX_NUM_TOKENS, availRam=${availBeforeMb}MB)")
 
-        // For 9B-class models (>= 4 GB), never silently fall back from GPU to CPU because
-        // CPU Mixed-INT4 decompression spikes RAM far higher than GPU and triggers LMK kills.
         val isLargeModel = spec.minBytes >= LARGE_MODEL_BYTES
-        val backends = when {
+        val textBackends = when {
             preferGpu && isLargeModel -> listOf(Backend.GPU())
             preferGpu -> listOf(Backend.GPU(), Backend.CPU())
             else -> listOf(Backend.CPU())
         }
-        for (backend in backends) {
+        // Enable visionBackend when the model supports vision (Gemma 4 E4B loads vision encoder lazily on demand)
+        val attempts: List<Pair<Backend, Backend?>> = buildList {
+            for (tb in textBackends) {
+                if (spec.supportsVision) {
+                    if (preferGpu) add(tb to Backend.GPU())
+                    add(tb to Backend.CPU())
+                }
+                add(tb to null)
+            }
+        }.distinctBy { it.first.name to it.second?.name }
+
+        for ((textBackend, visionBackend) in attempts) {
             val startMs = SystemClock.elapsedRealtime()
             val candidate = runCatching {
                 val cfg = EngineConfig(
                     modelPath = modelPath,
-                    backend = backend,
+                    backend = textBackend,
+                    visionBackend = visionBackend,
                     maxNumTokens = MAX_NUM_TOKENS,
+                    maxNumImages = if (visionBackend != null) 1 else null,
                     cacheDir = context.cacheDir.path,
                 )
                 Engine(cfg).also { it.initialize() }
             }.onFailure { err ->
-                Log.w(TAG, "Engine init failed for ${spec.name} on ${backend.name}: ${err.message}", err)
+                Log.w(
+                    TAG,
+                    "Engine init failed for ${spec.name} on text=${textBackend.name}, vision=${visionBackend?.name}: ${err.message}",
+                    err,
+                )
             }.getOrNull()
             if (candidate != null) {
                 val initMs = SystemClock.elapsedRealtime() - startMs
                 val availAfterMb = availableRamMb(context)
-                Log.i(TAG, "Engine ready for ${spec.name} on ${backend.name} in ${initMs}ms (availRam=${availAfterMb}MB)")
+                Log.i(
+                    TAG,
+                    "Engine ready for ${spec.name} on text=${textBackend.name}, vision=${visionBackend?.name} in ${initMs}ms (availRam=${availAfterMb}MB)",
+                )
                 engine = candidate
                 loadedPath = modelPath
                 loadedModelId = spec.id
+                loadedWithVision = visionBackend != null
                 _state.update { it.copy(loadedModelId = spec.id) }
                 return candidate
             }
@@ -539,6 +595,7 @@ object LocalLlmManager {
         engine = null
         loadedPath = null
         loadedModelId = null
+        loadedWithVision = false
         if (current != null) {
             Log.i(TAG, "Closing LiteRT-LM engine ($prevId)")
             runCatching { current.close() }

@@ -116,6 +116,7 @@ import com.nessuno6.systemintelligence.data.ProposedAction
 import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
+import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
 import com.nessuno6.systemintelligence.oneui.OneUi
 import com.nessuno6.systemintelligence.oneui.OneUiAction
@@ -1642,6 +1643,46 @@ private fun SettingsTab(
                                     progress = llm.downloadProgress,
                                     leftLabel = "Downloading ${spec.name}",
                                     rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
+                            val ocrState by PpOcrV5Engine.state.collectAsStateWithLifecycle()
+                            val ocrScope = rememberCoroutineScope()
+                            val ocrCtx = LocalContext.current
+                            LaunchedEffect(Unit) {
+                                PpOcrV5Engine.refreshState(ocrCtx)
+                            }
+                            OneUiListRow(
+                                title = "PP-OCRv5 (High-Res OCR · IT/EN)",
+                                value = when {
+                                    ocrState.isDownloading -> "${(ocrState.downloadProgress * 100).toInt()}%"
+                                    ocrState.downloaded -> "Ready • 13 MB"
+                                    else -> "13 MB"
+                                },
+                                summary = "Tiled high-resolution screenshot & receipt text extraction",
+                                showDivider = true,
+                                onClick = {
+                                    if (!ocrState.downloaded && !ocrState.isDownloading) {
+                                        ocrScope.launch { PpOcrV5Engine.ensureDownloaded(ocrCtx) }
+                                    }
+                                },
+                                trailing = {
+                                    when {
+                                        ocrState.isDownloading -> Unit
+                                        ocrState.downloaded -> OneUiTextButton("Remove") {
+                                            PpOcrV5Engine.deleteModel(ocrCtx)
+                                        }
+                                        else -> OneUiTextButton("Download") {
+                                            ocrScope.launch { PpOcrV5Engine.ensureDownloaded(ocrCtx) }
+                                        }
+                                    }
+                                },
+                            )
+                            if (ocrState.isDownloading) {
+                                OneUiProgressBarSection(
+                                    progress = ocrState.downloadProgress,
+                                    leftLabel = ocrState.statusMessage.ifBlank { "Downloading PP-OCRv5…" },
+                                    rightLabel = "${(ocrState.downloadProgress * 100).toInt()}%",
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                                 )
                             }
