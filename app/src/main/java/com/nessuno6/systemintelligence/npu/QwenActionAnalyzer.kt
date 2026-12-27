@@ -341,7 +341,7 @@ object QwenActionAnalyzer {
                 } else {
                     Result.failure(
                         aiCore.exceptionOrNull()
-                            ?: IllegalStateException("Download Gemma 4 E4B or enable AICore in Settings"),
+                            ?: IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
                     )
                 }
             }
@@ -362,7 +362,7 @@ object QwenActionAnalyzer {
                     Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
                 } else {
                     Result.failure(
-                        IllegalStateException("Download Gemma 4 E4B or enable AICore in Settings"),
+                        IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
                     )
                 }
             }

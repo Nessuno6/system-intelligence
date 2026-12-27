@@ -1646,6 +1646,37 @@ private fun SettingsTab(
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                                 )
                             }
+                            val visionSpec = LocalLlmManager.VISION_MODEL
+                            val visionDownloaded = visionSpec.id in llm.downloadedIds
+                            val visionDownloading = llm.downloadingModelId == visionSpec.id
+                            OneUiListRow(
+                                title = visionSpec.name,
+                                value = when {
+                                    visionDownloading -> "${(llm.downloadProgress * 100).toInt()}%"
+                                    visionDownloaded -> "Ready • ${visionSpec.approxSizeLabel}"
+                                    else -> visionSpec.approxSizeLabel
+                                },
+                                summary = "Describes photos, charts & UI before Qwen 3.5 4B summarises",
+                                showDivider = true,
+                                onClick = {
+                                    if (!visionDownloaded && !visionDownloading) viewModel.downloadLocalLlm(visionSpec)
+                                },
+                                trailing = {
+                                    when {
+                                        visionDownloading -> OneUiTextButton("Cancel") { viewModel.cancelLocalLlmDownload() }
+                                        visionDownloaded -> OneUiTextButton("Remove") { viewModel.deleteLocalLlm(visionSpec) }
+                                        else -> OneUiTextButton("Download") { viewModel.downloadLocalLlm(visionSpec) }
+                                    }
+                                },
+                            )
+                            if (visionDownloading) {
+                                OneUiProgressBarSection(
+                                    progress = llm.downloadProgress,
+                                    leftLabel = "Downloading ${visionSpec.name}",
+                                    rightLabel = "${(llm.downloadProgress * 100).toInt()}%",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
                             val ocrState by PpOcrV5Engine.state.collectAsStateWithLifecycle()
                             val ocrScope = rememberCoroutineScope()
                             val ocrCtx = LocalContext.current

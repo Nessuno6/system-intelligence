@@ -2,6 +2,7 @@ package com.nessuno6.systemintelligence.npu
 
 import android.app.ActivityManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
@@ -47,7 +48,7 @@ data class LocalLlmSpec(
 }
 
 data class LocalLlmUiState(
-    val selectedModelId: String = "gemma-4-e4b-it",
+    val selectedModelId: String = "qwen-3.5-4b-fp16-int4",
     val useGpu: Boolean = true,
     val downloadedIds: Set<String> = emptySet(),
     val downloadingModelId: String? = null,
@@ -59,28 +60,44 @@ data class LocalLlmUiState(
 /**
  * Application-scoped LiteRT-LM runtime for System Intelligence.
  * Owns a single background thread executor for Engine + Conversation lifecycle,
- * handles in-app `.litertlm` downloads into `filesDir/llm/`, and serves cross-app
- * multimodal (Vision + Text) and text-only inference requests from authorized clients such as My Collection.
+ * handles in-app `.litertlm` downloads into `filesDir/llm/`, and orchestrates:
+ * - **Qwen 3.5 4B** (`2.4 GB`): High-accuracy reasoning, Italian/English summarization & JSON action extraction.
+ * - **LFM2.5-VL-450M** (`417 MB`): Fast dedicated vision captioner that describes images/screenshots before
+ *   unloading and handing off `<visual_description>` + high-res `<ocr>` to Qwen 3.5 4B (zero RAM overlap).
  */
 object LocalLlmManager {
 
     val OVERNIGHT_MODEL = LocalLlmSpec(
-        id = "gemma-4-e4b-it",
-        name = "Gemma 4 E4B (Vision + Text)",
-        fileName = "gemma-4-E4B-it.litertlm",
-        repo = "litert-community/gemma-4-E4B-it-litert-lm",
-        approxSizeLabel = "3.5 GB",
-        minBytes = 3_300_000_000L,
+        id = "qwen-3.5-4b-fp16-int4",
+        name = "Qwen 3.5 4B",
+        fileName = "Qwen3.5-4B_mixed_int4_fp16_gpu_composite_v0200.litertlm",
+        repo = "litert-community/Qwen3.5-4B",
+        approxSizeLabel = "2.4 GB",
+        minBytes = 2_300_000_000L,
+        supportsVision = false,
+    )
+
+    val VISION_MODEL = LocalLlmSpec(
+        id = "lfm2.5-vl-450m-int4",
+        name = "LFM2.5-VL 450M (Vision)",
+        fileName = "LFM2.5-VL-450M_int4_fixB_v0200.litertlm",
+        repo = "litert-community/LFM2.5-VL-450M",
+        approxSizeLabel = "417 MB",
+        minBytes = 390_000_000L,
         supportsVision = true,
     )
 
-    val CATALOG: List<LocalLlmSpec> = listOf(OVERNIGHT_MODEL)
+    val CATALOG: List<LocalLlmSpec> = listOf(OVERNIGHT_MODEL, VISION_MODEL)
 
     private val LEGACY_OVERSIZED_FILES = listOf(
         "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
         "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm.part",
         "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
         "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm.part",
+        "gemma-4-E4B-it.litertlm",
+        "gemma-4-E4B-it.litertlm.part",
+        "gemma-4-E2B-it.litertlm",
+        "gemma-4-E2B-it.litertlm.part",
     )
 
     private val engineExecutor = Executors.newSingleThreadExecutor { r ->
@@ -154,17 +171,17 @@ object LocalLlmManager {
             if (cacheDir != null && cacheDir.exists()) {
                 cacheDir.listFiles()?.forEach { f ->
                     val name = f.name
-                    val isRetiredModelCache = name.contains("qwen", ignoreCase = true) ||
+                    val isRetiredModelCache = name.contains("gemma", ignoreCase = true) ||
                         name.contains("9b", ignoreCase = true) ||
-                        name.contains("4b_mixed", ignoreCase = true) ||
-                        name.contains("gemma3", ignoreCase = true) ||
-                        name.contains("gemma-3", ignoreCase = true) ||
-                        name.contains("gemma2", ignoreCase = true)
+                        name.contains("Qwen3-", ignoreCase = true) ||
+                        (name.contains("Qwen3.5-4B_mixed_int4_gpu", ignoreCase = true) &&
+                            !name.contains("fp16", ignoreCase = true))
                     val isOrphanedLlmCache = !hasCurrentModel && (
                         name.contains("litert", ignoreCase = true) ||
                             name.contains("xnnpack", ignoreCase = true) ||
                             name.contains("opencl", ignoreCase = true) ||
-                            name.contains("gemma", ignoreCase = true) ||
+                            name.contains("qwen", ignoreCase = true) ||
+                            name.contains("lfm", ignoreCase = true) ||
                             f.length() > 50_000_000L
                         )
                     if (isRetiredModelCache || isOrphanedLlmCache) {
@@ -175,7 +192,7 @@ object LocalLlmManager {
                 }
             }
             val prefs = IndexPreferences(appCtx)
-            if (prefs.selectedLocalLlmId !in CATALOG.map { it.id }) {
+            if (prefs.selectedLocalLlmId != OVERNIGHT_MODEL.id) {
                 prefs.selectedLocalLlmId = OVERNIGHT_MODEL.id
             }
         }
@@ -196,10 +213,11 @@ object LocalLlmManager {
     }
 
     fun activeDownloadedSpec(context: Context): LocalLlmSpec? {
-        val prefs = IndexPreferences(context)
-        val preferred = CATALOG.firstOrNull { it.id == prefs.selectedLocalLlmId }
-        if (preferred != null && isModelDownloaded(context, preferred)) return preferred
-        return CATALOG.firstOrNull { isModelDownloaded(context, it) }
+        return OVERNIGHT_MODEL.takeIf { isModelDownloaded(context, it) }
+    }
+
+    fun activeVisionSpec(context: Context): LocalLlmSpec? {
+        return VISION_MODEL.takeIf { isModelDownloaded(context, it) }
     }
 
     fun selectModel(context: Context, modelId: String) {
@@ -298,7 +316,9 @@ object LocalLlmManager {
             if (!tmpFile.renameTo(finalFile)) {
                 throw IllegalStateException("Unable to save model file")
             }
-            IndexPreferences(appCtx).selectedLocalLlmId = spec.id
+            if (!spec.supportsVision) {
+                IndexPreferences(appCtx).selectedLocalLlmId = spec.id
+            }
             _state.update {
                 it.copy(
                     downloadingModelId = null,
@@ -417,9 +437,87 @@ object LocalLlmManager {
     )
 
     /**
-     * Runs a structured prompt (optionally with an attached JPEG image for native Vision models
-     * like Gemma 4 E4B) against the active downloaded `.litertlm` model on the dedicated
-     * single-thread LiteRT-LM executor, and auto-unloads the model from RAM after inactivity.
+     * Generates a rich visual description of an image/screenshot using the dedicated lightweight
+     * Vision model ([VISION_MODEL] = LFM2.5-VL-450M, 417 MB), then immediately closes it so it
+     * never shares RAM with [OVERNIGHT_MODEL] (Qwen 3.5 4B).
+     */
+    suspend fun describeImageWithVision(
+        context: Context,
+        imageJpegBytes: ByteArray,
+    ): Result<String> {
+        if (imageJpegBytes.isEmpty()) return Result.failure(IllegalArgumentException("Empty image"))
+        idleUnloadJob?.cancel()
+        idleUnloadJob = null
+        activeInferenceCount++
+        return try {
+            withContext(engineDispatcher) {
+                mutex.withLock {
+                    val appCtx = context.applicationContext
+                    val spec = activeVisionSpec(appCtx)
+                        ?: return@withContext Result.failure(IllegalStateException("Vision model not downloaded"))
+                    val file = modelFile(appCtx, spec)
+                    val prefs = IndexPreferences(appCtx)
+
+                    // LFM2.5-VL-450M requires visionBackend = CPU on Android LiteRT-LM (GPU RESIZE_BILINEAR
+                    // constant-input op is rejected on Adreno); text decoder uses GPU when enabled.
+                    val readyEngine = ensureEngineLocked(
+                        context = appCtx,
+                        spec = spec,
+                        modelPath = file.absolutePath,
+                        preferGpu = prefs.localLlmUseGpu,
+                        needVision = true,
+                        forceCpuVision = true,
+                    ) ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
+
+                    var conv: Conversation? = null
+                    try {
+                        val startMs = SystemClock.elapsedRealtime()
+                        conv = readyEngine.createConversation(
+                            ConversationConfig(
+                                systemInstruction = Contents.of(
+                                    "Describe the image accurately and concisely in 2-4 sentences. " +
+                                        "Mention the app/screen type if it is a screenshot, main subjects/objects, " +
+                                        "layout, and any prominent visible text, numbers, dates, or prices.",
+                                ),
+                            ),
+                        )
+                        val sb = StringBuilder()
+                        conv.sendMessageAsync(
+                            Contents.of(
+                                Content.ImageBytes(imageJpegBytes),
+                                Content.Text("Describe everything important in this image."),
+                            ),
+                        ).collect { chunk ->
+                            sb.append(chunk.toString())
+                        }
+                        val elapsed = SystemClock.elapsedRealtime() - startMs
+                        val out = sb.toString().trim()
+                        Log.i(TAG, "${spec.name} visual caption finished in ${elapsed}ms (${out.length} chars)")
+                        Result.success(out)
+                    } catch (ce: CancellationException) {
+                        conv?.cancelProcess()
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "${spec.name} vision failed: ${t.message}", t)
+                        Result.failure(t)
+                    } finally {
+                        runCatching { conv?.close() }
+                        // Always release 417 MB vision engine immediately before Qwen 3.5 4B loads
+                        closeEngineLocked()
+                    }
+                }
+            }
+        } finally {
+            lastInferenceFinishedElapsedMs = SystemClock.elapsedRealtime()
+            activeInferenceCount = (activeInferenceCount - 1).coerceAtLeast(0)
+        }
+    }
+
+    /**
+     * Runs a structured prompt against [OVERNIGHT_MODEL] (Qwen 3.5 4B).
+     * When [imageJpegBytes] is supplied and [VISION_MODEL] (LFM2.5-VL-450M) is downloaded,
+     * runs Stage 1 visual captioning first (unloading it immediately) and injects the
+     * `<visual_description>` into Qwen 3.5 4B's prompt for maximum accuracy.
      */
     suspend fun runPromptWithImage(
         context: Context,
@@ -427,6 +525,42 @@ object LocalLlmManager {
         prompt: String,
         imageJpegBytes: ByteArray? = null,
     ): Result<String> {
+        val visualCaption = if (imageJpegBytes != null && imageJpegBytes.isNotEmpty()) {
+            if (activeVisionSpec(context) != null) {
+                describeImageWithVision(context, imageJpegBytes).getOrNull()?.takeIf { it.isNotBlank() }
+            } else {
+                // Zero-download fallback: ask AICore Gemini Nano Vision for a short visual description
+                val bmp = runCatching { BitmapFactory.decodeByteArray(imageJpegBytes, 0, imageJpegBytes.size) }.getOrNull()
+                if (bmp != null) {
+                    try {
+                        AiCorePromptEngine.generateWithImage(
+                            bitmap = bmp,
+                            systemInstruction = "Describe the image concisely in 2-3 sentences: subjects, scene/app context, and any prominent visible text.",
+                            prompt = "Describe this image.",
+                            maxOutputTokens = 160,
+                        ).getOrNull()?.trim()?.takeIf { it.isNotBlank() }
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                } else {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        val finalPrompt = if (!visualCaption.isNullOrBlank() && !prompt.contains("<visual_description>")) {
+            buildString {
+                appendLine(prompt.trim())
+                appendLine()
+                appendLine("<visual_description>")
+                appendLine(visualCaption.take(1200))
+                appendLine("</visual_description>")
+            }
+        } else {
+            prompt
+        }
+
         idleUnloadJob?.cancel()
         idleUnloadJob = null
         activeInferenceCount++
@@ -439,8 +573,7 @@ object LocalLlmManager {
                     val file = modelFile(appCtx, spec)
                     val prefs = IndexPreferences(appCtx)
 
-                    val wantVision = imageJpegBytes != null && imageJpegBytes.isNotEmpty() && spec.supportsVision
-                    val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu, wantVision)
+                    val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu, needVision = false)
                         ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
 
                     var conv: Conversation? = null
@@ -452,21 +585,11 @@ object LocalLlmManager {
                             ),
                         )
                         val sb = StringBuilder()
-                        val flow = if (wantVision && loadedWithVision && imageJpegBytes != null) {
-                            conv.sendMessageAsync(
-                                Contents.of(
-                                    Content.ImageBytes(imageJpegBytes),
-                                    Content.Text(prompt),
-                                ),
-                            )
-                        } else {
-                            conv.sendMessageAsync(prompt)
-                        }
-                        flow.collect { chunk ->
+                        conv.sendMessageAsync(finalPrompt).collect { chunk ->
                             sb.append(chunk.toString())
                         }
                         val elapsed = SystemClock.elapsedRealtime() - startMs
-                        Log.i(TAG, "${spec.name} (vision=${wantVision && loadedWithVision}) inference finished in ${elapsed}ms (${sb.length} chars)")
+                        Log.i(TAG, "${spec.name} (visualCaption=${!visualCaption.isNullOrBlank()}) inference finished in ${elapsed}ms (${sb.length} chars)")
                         Result.success(sb.toString().trim())
                     } catch (ce: CancellationException) {
                         conv?.cancelProcess()
@@ -517,6 +640,7 @@ object LocalLlmManager {
         modelPath: String,
         preferGpu: Boolean,
         needVision: Boolean = false,
+        forceCpuVision: Boolean = false,
     ): Engine? {
         if (engine != null && loadedPath == modelPath && (!needVision || loadedWithVision)) {
             Log.d(TAG, "Reusing warm engine for ${spec.name} (vision=$loadedWithVision)")
@@ -529,8 +653,9 @@ object LocalLlmManager {
 
         val mi = memoryInfo(context)
         val availBeforeMb = mi?.let { it.availMem / (1024L * 1024L) } ?: -1L
-        if (mi != null && (mi.lowMemory || availBeforeMb in 0 until MIN_FREE_RAM_MB)) {
-            Log.w(TAG, "Skipping ${spec.name} init: low available RAM (${availBeforeMb}MB < ${MIN_FREE_RAM_MB}MB); falling back to AICore")
+        val minRamMb = if (spec.minBytes < 1_000_000_000L) 900L else MIN_FREE_RAM_MB
+        if (mi != null && (mi.lowMemory || availBeforeMb in 0 until minRamMb)) {
+            Log.w(TAG, "Skipping ${spec.name} init: low available RAM (${availBeforeMb}MB < ${minRamMb}MB); falling back to AICore")
             return null
         }
         Log.i(TAG, "Initializing ${spec.name} (preferGpu=$preferGpu, vision=$needVision, maxNumTokens=$MAX_NUM_TOKENS, availRam=${availBeforeMb}MB)")
@@ -541,14 +666,14 @@ object LocalLlmManager {
             preferGpu -> listOf(Backend.GPU(), Backend.CPU())
             else -> listOf(Backend.CPU())
         }
-        // Enable visionBackend when the model supports vision (Gemma 4 E4B loads vision encoder lazily on demand)
         val attempts: List<Pair<Backend, Backend?>> = buildList {
             for (tb in textBackends) {
-                if (spec.supportsVision) {
-                    if (preferGpu) add(tb to Backend.GPU())
+                if (spec.supportsVision && needVision) {
+                    if (!forceCpuVision && preferGpu) add(tb to Backend.GPU())
                     add(tb to Backend.CPU())
+                } else {
+                    add(tb to null)
                 }
-                add(tb to null)
             }
         }.distinctBy { it.first.name to it.second?.name }
 

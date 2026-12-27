@@ -76,9 +76,10 @@ object PpOcrV5Engine {
     private const val DET_BOX_THRESH = 0.50f
     private const val DET_UNCLIP_RATIO = 1.50f
     private const val DET_MAX_CANDIDATES = 240
-    private const val REC_DEFAULT_HEIGHT = 32
-    private const val REC_MIN_WIDTH = 32
-    private const val REC_MAX_WIDTH = 1024
+    // PP-OCRv5 mobile recognition models are trained at fixed height 48 (inference.yml: [3, 48, 320])
+    private const val REC_DEFAULT_HEIGHT = 48
+    private const val REC_MIN_WIDTH = 48
+    private const val REC_MAX_WIDTH = 1280
     private const val REC_MIN_CONFIDENCE = 0.45f
     private const val HIGH_RES_MAX_SIDE = 2400
 
@@ -574,12 +575,14 @@ object PpOcrV5Engine {
             val offset = t * numClasses
             var bestIdx = 0
             var bestVal = scores[offset]
+            var minVal = bestVal
             for (c in 1 until numClasses) {
                 val v = scores[offset + c]
                 if (v > bestVal) {
                     bestVal = v
                     bestIdx = c
                 }
+                if (v < minVal) minVal = v
             }
             if (bestIdx != 0 && bestIdx != prevIdx) {
                 val dictIdx = bestIdx - 1
@@ -589,8 +592,18 @@ object PpOcrV5Engine {
                     else -> ""
                 }
                 if (token.isNotEmpty()) {
+                    // Convert raw logits to probability if output is not already softmax-normalized
+                    val prob = if (bestVal > 1.01f || minVal < -0.01f) {
+                        var sumExp = 0.0
+                        for (c in 0 until numClasses) {
+                            sumExp += kotlin.math.exp((scores[offset + c] - bestVal).toDouble())
+                        }
+                        if (sumExp > 0.0) (1.0 / sumExp).toFloat() else 0f
+                    } else {
+                        bestVal.coerceIn(0f, 1f)
+                    }
                     sb.append(token)
-                    confSum += bestVal.coerceIn(0f, 1f)
+                    confSum += prob
                     charCount++
                 }
             }
