@@ -9,5 +9,8 @@ app/build/
 /captures/
 .externalNativeBuild/
 .cxx/
+app/.cxx/
+*.gguf
+*.jsonl
 *.jks
 *.keystore

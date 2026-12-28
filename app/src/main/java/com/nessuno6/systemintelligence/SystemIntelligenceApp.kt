@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import com.nessuno6.systemintelligence.npu.AiCorePromptEngine
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.ModelDownloadService
+import com.nessuno6.systemintelligence.npu.PersonalReplyGgufEngine
 import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import com.nessuno6.systemintelligence.updater.GitHubUpdater
 import com.nessuno6.systemintelligence.worker.NighttimeScheduler
@@ -27,6 +28,7 @@ class SystemIntelligenceApp : Application() {
         // in the gap between Analyze and ProposeActions and reloads 5.6 GB twice.
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
+            PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = true)
             AiCorePromptEngine.closeIfIdleAsync()
         }
     }
@@ -34,6 +36,7 @@ class SystemIntelligenceApp : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
+        PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = true)
         AiCorePromptEngine.closeIfIdleAsync()
     }
 }

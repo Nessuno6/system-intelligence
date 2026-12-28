@@ -27,6 +27,7 @@ import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NudgeNanoNetEngine
 import com.nessuno6.systemintelligence.npu.PeerOffloadAnalyzer
+import com.nessuno6.systemintelligence.npu.PersonalReplyGgufEngine
 import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
@@ -122,6 +123,32 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("param_count", res?.paramCount ?: 0)
                     putInt("size_bytes", res?.sizeBytes ?: 0)
                     putString("model_name", NudgeNanoNetEngine.MODEL_NAME)
+                }
+            }
+            METHOD_SUGGESTED_REPLIES -> {
+                val transcript = arg ?: extras?.getString("prompt").orEmpty()
+                val numCandidates = (extras?.getInt("num_candidates", 3) ?: 3).coerceIn(1, 4)
+                val res = if (PersonalReplyGgufEngine.isEnabledAndPresent(ctx)) {
+                    runBlocking {
+                        PersonalReplyGgufEngine.generateSuggestedRepliesJson(
+                            context = ctx,
+                            transcript = transcript,
+                            numCandidates = numCandidates,
+                        )
+                    }
+                } else {
+                    null
+                }
+                Bundle().apply {
+                    putBoolean("ok", res != null)
+                    putString("reply", res?.first.orEmpty())
+                    putString("result", res?.first.orEmpty())
+                    putString("model_name", res?.second.orEmpty())
+                    putString("engine", if (res != null) "Personal GGUF (llama.cpp)" else "")
+                    putString(
+                        "error",
+                        if (res != null) "" else "No optional personal smart-reply GGUF model selected",
+                    )
                 }
             }
             METHOD_WRITING_ASSIST -> {
@@ -1022,6 +1049,7 @@ class IndexedFilesProvider : ContentProvider() {
         const val METHOD_ANALYZE_OFFLOAD_BATCH = "analyze_offload_batch"
         const val METHOD_APPLY_OFFLOAD_RESULT = "apply_offload_result"
         const val METHOD_CLASSIFY_NUDGE = "classify_nudge"
+        const val METHOD_SUGGESTED_REPLIES = "suggested_replies"
         const val METHOD_WRITING_ASSIST = "writing_assist"
         const val METHOD_LOCAL_LLM_STATUS = "local_llm_status"
         const val METHOD_TRANSCRIBE_AUDIO = "transcribe_audio"

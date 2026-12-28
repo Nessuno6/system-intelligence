@@ -254,6 +254,19 @@ class IndexPreferences(context: Context) {
         get() = prefs.getBoolean("local_llm_use_gpu", true)
         set(value) = prefs.edit().putBoolean("local_llm_use_gpu", value).apply()
 
+    // Optional local-only personal smart-reply GGUF model (never uploaded to GitHub or cloud backup)
+    var personalReplyGgufEnabled: Boolean
+        get() = prefs.getBoolean("personal_reply_gguf_enabled", true)
+        set(value) = prefs.edit().putBoolean("personal_reply_gguf_enabled", value).apply()
+
+    var personalReplyGgufName: String
+        get() = prefs.getString("personal_reply_gguf_name", "").orEmpty()
+        set(value) = prefs.edit().putString("personal_reply_gguf_name", value).apply()
+
+    var personalReplyGgufSizeBytes: Long
+        get() = prefs.getLong("personal_reply_gguf_size_bytes", 0L)
+        set(value) = prefs.edit().putLong("personal_reply_gguf_size_bytes", value).apply()
+
     /** Sync scanned & analyzed data over Better Ecosystem Services' Intelligence plugin during the night. */
     var enableNighttimeBesSync: Boolean
         get() = prefs.getBoolean("enable_nighttime_bes_sync", true)
@@ -364,8 +377,11 @@ class IndexPreferences(context: Context) {
     fun exportAllToJson(): org.json.JSONObject {
         val root = org.json.JSONObject()
         for ((k, v) in prefs.all) {
-            // Skip transient local-only sync/update pointers
-            if (k == "last_update_check_ms" || k == "cloud_backup_remote_file_id") continue
+            // Skip transient local-only sync/update pointers and local-only GGUF file metadata
+            if (k == "last_update_check_ms" ||
+                k == "cloud_backup_remote_file_id" ||
+                k.startsWith("personal_reply_gguf_")
+            ) continue
             when (v) {
                 is Boolean, is Int, is Long, is Float, is String -> root.put(k, v)
             }
@@ -378,7 +394,10 @@ class IndexPreferences(context: Context) {
         val keys = root.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            if (k == "last_update_check_ms" || k == "cloud_backup_remote_file_id") continue
+            if (k == "last_update_check_ms" ||
+                k == "cloud_backup_remote_file_id" ||
+                k.startsWith("personal_reply_gguf_")
+            ) continue
             val v = root.opt(k)
             when (v) {
                 is Boolean -> editor.putBoolean(k, v)

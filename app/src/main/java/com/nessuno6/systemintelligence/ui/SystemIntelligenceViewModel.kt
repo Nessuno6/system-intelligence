@@ -55,6 +55,8 @@ import com.nessuno6.systemintelligence.npu.ModelSetupEstimator
 import com.nessuno6.systemintelligence.npu.NpuAccelerator
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NpuInfo
+import com.nessuno6.systemintelligence.npu.PersonalReplyGgufEngine
+import com.nessuno6.systemintelligence.npu.PersonalReplyGgufUiState
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
 import com.nessuno6.systemintelligence.npu.ThinkingLevel
 import com.nessuno6.systemintelligence.provider.IndexedFilesProvider
@@ -130,6 +132,7 @@ data class MainUiState(
     val isCheckingUpdate: Boolean = false,
     val downloadProgress: Float? = null,
     val localLlm: LocalLlmUiState = LocalLlmUiState(),
+    val personalReplyGguf: PersonalReplyGgufUiState = PersonalReplyGgufUiState(),
     val aiCorePrompt: AiCorePromptState = AiCorePromptState(),
     val proposals: List<ProposedAction> = emptyList(),
     val isAnalyzingProposals: Boolean = false,
@@ -219,6 +222,11 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(localLlm = llm) }
             }
         }
+        viewModelScope.launch {
+            PersonalReplyGgufEngine.state.collect { gguf ->
+                _state.update { it.copy(personalReplyGguf = gguf) }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             IndexDatabase.proposalsChangedVersion.collect { version ->
                 if (version > 0L) {
@@ -228,6 +236,7 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         LocalLlmManager.refreshState(ctx)
+        PersonalReplyGgufEngine.refreshState(ctx)
         refreshAll()
         probeNpuStatus()
     }
@@ -853,6 +862,22 @@ class SystemIntelligenceViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setLocalLlmUseGpu(useGpu: Boolean) {
         LocalLlmManager.setUseGpu(ctx, useGpu)
+    }
+
+    fun importPersonalReplyGguf(uri: Uri) {
+        viewModelScope.launch {
+            PersonalReplyGgufEngine.importModelFromUri(ctx, uri)
+        }
+    }
+
+    fun removePersonalReplyGguf() {
+        viewModelScope.launch {
+            PersonalReplyGgufEngine.removeModel(ctx)
+        }
+    }
+
+    fun setPersonalReplyGgufEnabled(enabled: Boolean) {
+        PersonalReplyGgufEngine.setEnabled(ctx, enabled)
     }
 
     fun runQwenProposalScan() {

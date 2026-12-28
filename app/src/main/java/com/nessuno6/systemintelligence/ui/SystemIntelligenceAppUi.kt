@@ -116,6 +116,7 @@ import com.nessuno6.systemintelligence.data.ProposedAction
 import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
 import com.nessuno6.systemintelligence.npu.LocalLlmManager
+import com.nessuno6.systemintelligence.npu.PersonalReplyGgufEngine
 import com.nessuno6.systemintelligence.npu.PpOcrV5Engine
 import com.nessuno6.systemintelligence.npu.WhisperOnDeviceTranscriber
 import com.nessuno6.systemintelligence.oneui.OneUi
@@ -1756,6 +1757,69 @@ private fun SettingsTab(
                                     rightLabel = "${(whisper.downloadProgress * 100).toInt()}%",
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                                 )
+                            }
+                            val personalGguf = state.personalReplyGguf
+                            val ggufPickerLauncher = rememberLauncherForActivityResult(
+                                ActivityResultContracts.OpenDocument(),
+                            ) { uri ->
+                                if (uri != null) {
+                                    viewModel.importPersonalReplyGguf(uri)
+                                }
+                            }
+                            val ggufValue = when {
+                                personalGguf.isImporting -> "${(personalGguf.importProgress * 100).toInt()}%"
+                                personalGguf.installed -> {
+                                    val sz = PersonalReplyGgufEngine.formatSizeLabel(personalGguf.sizeBytes)
+                                    val stateTag = if (personalGguf.enabled) "Ready" else "Paused"
+                                    "$stateTag • $sz"
+                                }
+                                else -> "Optional"
+                            }
+                            val ggufSummary = when {
+                                personalGguf.isImporting && personalGguf.statusMessage.isNotBlank() -> personalGguf.statusMessage
+                                personalGguf.installed -> "${personalGguf.fileName} · Local GGUF for OpenNudge replies (tap to replace)"
+                                personalGguf.statusMessage.isNotBlank() -> personalGguf.statusMessage
+                                else -> "Select a local .gguf file for OpenNudge keyboard replies"
+                            }
+                            OneUiListRow(
+                                title = "Personal Smart-Reply (GGUF)",
+                                value = ggufValue,
+                                summary = ggufSummary,
+                                showDivider = true,
+                                onClick = {
+                                    if (!personalGguf.isImporting) {
+                                        ggufPickerLauncher.launch(arrayOf("*/*"))
+                                    }
+                                },
+                                trailing = {
+                                    when {
+                                        personalGguf.isImporting -> Unit
+                                        personalGguf.installed -> OneUiTextButton("Remove") {
+                                            viewModel.removePersonalReplyGguf()
+                                        }
+                                        else -> OneUiTextButton("Select file") {
+                                            ggufPickerLauncher.launch(arrayOf("*/*"))
+                                        }
+                                    }
+                                },
+                            )
+                            if (personalGguf.isImporting) {
+                                OneUiProgressBarSection(
+                                    progress = personalGguf.importProgress,
+                                    leftLabel = personalGguf.statusMessage.ifBlank { "Importing personal GGUF…" },
+                                    rightLabel = "${(personalGguf.importProgress * 100).toInt()}%",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
+                            if (personalGguf.installed) {
+                                ToggleRow(
+                                    title = "Use personal model for keyboard replies",
+                                    summary = "Runs locally via llama.cpp for OpenNudge; falls back to AICore when off",
+                                    checked = personalGguf.enabled,
+                                    showDivider = true,
+                                ) {
+                                    viewModel.setPersonalReplyGgufEnabled(it)
+                                }
                             }
                             val aiCore = state.aiCorePrompt
                             OneUiListRow(
