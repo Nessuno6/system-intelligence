@@ -13,8 +13,8 @@ android {
         applicationId = "com.nessuno6.systemintelligence"
         minSdk = 26
         targetSdk = 37
-        versionCode = 54
-        versionName = "2.32.0"
+        versionCode = 55
+        versionName = "2.32.1"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Nessuno6\"")
         buildConfigField("String", "GITHUB_REPO", "\"system-intelligence\"")

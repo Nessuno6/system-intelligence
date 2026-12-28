@@ -23,20 +23,31 @@ class SystemIntelligenceApp : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Do NOT unload on TRIM_MEMORY_UI_HIDDEN (20) or TRIM_MEMORY_RUNNING_LOW (10) while
-        // serving cross-app IPC (e.g. My Collection), otherwise the engine gets torn down
-        // in the gap between Analyze and ProposeActions and reloads 5.6 GB twice.
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-            LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
-            PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = true)
-            AiCorePromptEngine.closeIfIdleAsync()
+        // IntelligenceNotificationListenerService keeps this process at oom_adj=100 (perceptible),
+        // so Android delivers TRIM_MEMORY_RUNNING_LOW (10) / TRIM_MEMORY_RUNNING_CRITICAL (15)
+        // rather than TRIM_MEMORY_BACKGROUND (40) when system RAM runs low.
+        // Still skip TRIM_MEMORY_UI_HIDDEN (20) so switching apps during cross-app IPC doesn't
+        // prematurely tear down a warm engine mid-workflow.
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = false)
+                PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = false)
+                AiCorePromptEngine.closeIfIdleAsync()
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
+                PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = true)
+                AiCorePromptEngine.closeIfIdleAsync()
+            }
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = true)
-        PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = true)
+        LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = false)
+        PersonalReplyGgufEngine.unloadIfIdleAsync(respectGracePeriod = false)
         AiCorePromptEngine.closeIfIdleAsync()
     }
 }

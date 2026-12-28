@@ -170,19 +170,21 @@ STRICT RULES:
             }
         }
 
-        // 3. Last local fallback: Qwen 3.5 4B ONLY while actively charging (never loads 5 GB on battery)
+        // 3. Last local fallback: Qwen 3.5 4B ONLY while actively charging (never loads 4 GB on battery,
+        // and still bounded by LocalLlmManager's RAM/thermal/timeout guards)
         if (NighttimeScheduler.isCharging(context) && LocalLlmManager.activeDownloadedSpec(context) != null) {
-            val qwen = QwenActionAnalyzer.runInference(
+            val qwen = LocalLlmManager.runPrompt(
                 context = context,
                 systemInstruction = MASTER_SYSTEM_PROMPT,
                 prompt = taskPrompt,
-                mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                isOvernight = false,
+                maxOutputChars = 2_048,
             )
             if (qwen.isSuccess) {
-                val pair = qwen.getOrThrow()
-                val cleaned = cleanModelOutput(pair.first)
+                val cleaned = cleanModelOutput(qwen.getOrThrow())
                 if (cleaned.isNotBlank()) {
-                    return AssistResult(ok = true, text = cleaned, engine = pair.second)
+                    val modelName = LocalLlmManager.activeDownloadedSpec(context)?.name ?: "Qwen 3.5 4B"
+                    return AssistResult(ok = true, text = cleaned, engine = modelName)
                 }
             }
         }

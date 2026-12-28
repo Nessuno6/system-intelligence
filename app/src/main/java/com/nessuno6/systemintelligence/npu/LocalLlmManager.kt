@@ -3,6 +3,8 @@ package com.nessuno6.systemintelligence.npu
 import android.app.ActivityManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
@@ -13,11 +15,13 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.nessuno6.systemintelligence.data.IndexPreferences
+import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,11 +32,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 data class LocalLlmSpec(
     val id: String,
@@ -118,15 +124,30 @@ object LocalLlmManager {
     private var lastInferenceFinishedElapsedMs: Long = 0L
     @Volatile
     private var cancelRequested: Boolean = false
+    private val pendingWaiters = AtomicInteger(0)
+
+    private class OutputLimitReached : CancellationException("Output character limit reached")
 
     private const val TAG = "LocalLlmManager"
-    private const val IDLE_UNLOAD_MS = 45_000L
-    private const val CHARGING_IDLE_UNLOAD_MS = 120_000L
-    private const val TRIM_GRACE_MS = 15_000L
+    internal const val INTERACTIVE_IDLE_UNLOAD_MS = 15_000L
+    internal const val BACKGROUND_IDLE_UNLOAD_MS = 25_000L
+    internal const val BACKGROUND_CHARGING_IDLE_UNLOAD_MS = 45_000L
+    private const val TRIM_GRACE_MS = 8_000L
     private const val MAX_NUM_TOKENS = 4096
     private const val MAX_CACHE_FILE_BYTES = 1_500_000_000L
-    private const val MIN_FREE_RAM_MB = 2_000L
+    internal const val MIN_FREE_RAM_SMALL_MODEL_MB = 1_000L
+    internal const val MIN_FREE_RAM_LARGE_IDLE_MB = 3_000L
+    internal const val MIN_FREE_RAM_LARGE_INTERACTIVE_MB = 4_500L
     private const val LARGE_MODEL_BYTES = 4_000_000_000L
+    private const val HEAVY_GPU_MODEL_BYTES = 2_000_000_000L
+    private const val MAX_PENDING_WAITERS = 2
+    private const val INTERACTIVE_MUTEX_WAIT_MS = 12_000L
+    private const val OVERNIGHT_MUTEX_WAIT_MS = 60_000L
+    private const val INTERACTIVE_INFERENCE_TIMEOUT_MS = 45_000L
+    private const val OVERNIGHT_INFERENCE_TIMEOUT_MS = 90_000L
+    private const val VISION_INFERENCE_TIMEOUT_MS = 30_000L
+    private const val DEFAULT_MAX_OUTPUT_CHARS = 4_096
+    private const val VISION_MAX_OUTPUT_CHARS = 1_500
     @Volatile
     private var activeConnection: HttpURLConnection? = null
 
@@ -402,16 +423,51 @@ object LocalLlmManager {
         }
     }
 
-    private fun scheduleIdleUnload(isCharging: Boolean = false) {
+    internal fun computeIdleUnloadDelayMs(isCharging: Boolean, isDeviceInUse: Boolean): Long {
+        // When the user is actively using the phone, never hold ~4 GB of unswappable GPU RAM
+        // pinned for 2 minutes just because USB/charging is connected.
+        if (isDeviceInUse) return INTERACTIVE_IDLE_UNLOAD_MS
+        return if (isCharging) BACKGROUND_CHARGING_IDLE_UNLOAD_MS else BACKGROUND_IDLE_UNLOAD_MS
+    }
+
+    internal fun shouldAllowModelLoad(
+        modelMinBytes: Long,
+        availableRamMb: Long,
+        lowMemory: Boolean,
+        isDeviceInUse: Boolean,
+        thermalStatus: Int,
+    ): Boolean {
+        if (lowMemory) return false
+        val isHeavyGpuModel = modelMinBytes >= HEAVY_GPU_MODEL_BYTES
+        // Thermal guard: avoid loading a 4 GB GPU model when the device is already throttling
+        if (isHeavyGpuModel) {
+            val maxThermal = if (isDeviceInUse) {
+                PowerManager.THERMAL_STATUS_LIGHT
+            } else {
+                PowerManager.THERMAL_STATUS_MODERATE
+            }
+            if (thermalStatus >= maxThermal) return false
+        } else if (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+            return false
+        }
+        val minRamMb = when {
+            modelMinBytes < 1_000_000_000L -> MIN_FREE_RAM_SMALL_MODEL_MB
+            isDeviceInUse -> MIN_FREE_RAM_LARGE_INTERACTIVE_MB
+            else -> MIN_FREE_RAM_LARGE_IDLE_MB
+        }
+        return availableRamMb < 0L || availableRamMb >= minRamMb
+    }
+
+    private fun scheduleIdleUnload(isCharging: Boolean = false, isDeviceInUse: Boolean = true) {
         idleUnloadJob?.cancel()
-        val waitMs = if (isCharging) CHARGING_IDLE_UNLOAD_MS else IDLE_UNLOAD_MS
+        val waitMs = computeIdleUnloadDelayMs(isCharging = isCharging, isDeviceInUse = isDeviceInUse)
         idleUnloadJob = lifecycleScope.launch {
             delay(waitMs)
             if (activeInferenceCount == 0) {
                 withContext(engineDispatcher) {
                     mutex.withLock {
                         if (activeInferenceCount == 0) {
-                            Log.i(TAG, "Auto-unloading idle model $loadedModelId after ${waitMs}ms")
+                            Log.i(TAG, "Auto-unloading idle model $loadedModelId after ${waitMs}ms (charging=$isCharging, inUse=$isDeviceInUse)")
                             closeEngineLocked()
                         }
                     }
@@ -422,18 +478,22 @@ object LocalLlmManager {
 
     /**
      * Runs a single structured prompt against the active downloaded `.litertlm` model on the
-     * dedicated single-thread LiteRT-LM executor, and auto-unloads the model from RAM after
-     * [IDLE_UNLOAD_MS] of inactivity so memory is never held idle.
+     * dedicated single-thread LiteRT-LM executor, with hard timeout/output caps and aggressive
+     * idle auto-unload so multi-GB GPU allocations never starve foreground UI.
      */
     suspend fun runPrompt(
         context: Context,
         systemInstruction: String,
         prompt: String,
+        isOvernight: Boolean = false,
+        maxOutputChars: Int = DEFAULT_MAX_OUTPUT_CHARS,
     ): Result<String> = runPromptWithImage(
         context = context,
         systemInstruction = systemInstruction,
         prompt = prompt,
         imageJpegBytes = null,
+        isOvernight = isOvernight,
+        maxOutputChars = maxOutputChars,
     )
 
     /**
@@ -446,68 +506,92 @@ object LocalLlmManager {
         imageJpegBytes: ByteArray,
     ): Result<String> {
         if (imageJpegBytes.isEmpty()) return Result.failure(IllegalArgumentException("Empty image"))
+        if (pendingWaiters.incrementAndGet() > MAX_PENDING_WAITERS) {
+            pendingWaiters.decrementAndGet()
+            return Result.failure(IllegalStateException("Vision engine busy"))
+        }
         idleUnloadJob?.cancel()
         idleUnloadJob = null
         activeInferenceCount++
         return try {
-            withContext(engineDispatcher) {
-                mutex.withLock {
-                    val appCtx = context.applicationContext
-                    val spec = activeVisionSpec(appCtx)
-                        ?: return@withContext Result.failure(IllegalStateException("Vision model not downloaded"))
-                    val file = modelFile(appCtx, spec)
-                    val prefs = IndexPreferences(appCtx)
+            withTimeout(INTERACTIVE_MUTEX_WAIT_MS + VISION_INFERENCE_TIMEOUT_MS) {
+                withContext(engineDispatcher) {
+                    mutex.withLock {
+                        val appCtx = context.applicationContext
+                        val spec = activeVisionSpec(appCtx)
+                            ?: return@withLock Result.failure(IllegalStateException("Vision model not downloaded"))
+                        val file = modelFile(appCtx, spec)
+                        val prefs = IndexPreferences(appCtx)
 
-                    // LFM2.5-VL-450M requires visionBackend = CPU on Android LiteRT-LM (GPU RESIZE_BILINEAR
-                    // constant-input op is rejected on Adreno); text decoder uses GPU when enabled.
-                    val readyEngine = ensureEngineLocked(
-                        context = appCtx,
-                        spec = spec,
-                        modelPath = file.absolutePath,
-                        preferGpu = prefs.localLlmUseGpu,
-                        needVision = true,
-                        forceCpuVision = true,
-                    ) ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
+                        // LFM2.5-VL-450M requires visionBackend = CPU on Android LiteRT-LM (GPU RESIZE_BILINEAR
+                        // constant-input op is rejected on Adreno); text decoder uses GPU when enabled.
+                        val readyEngine = ensureEngineLocked(
+                            context = appCtx,
+                            spec = spec,
+                            modelPath = file.absolutePath,
+                            preferGpu = prefs.localLlmUseGpu,
+                            needVision = true,
+                            forceCpuVision = true,
+                        ) ?: return@withLock Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
 
-                    var conv: Conversation? = null
-                    try {
-                        val startMs = SystemClock.elapsedRealtime()
-                        conv = readyEngine.createConversation(
-                            ConversationConfig(
-                                systemInstruction = Contents.of(
-                                    "Describe the image accurately and concisely in 2-4 sentences. " +
-                                        "Mention the app/screen type if it is a screenshot, main subjects/objects, " +
-                                        "layout, and any prominent visible text, numbers, dates, or prices.",
-                                ),
-                            ),
-                        )
+                        var conv: Conversation? = null
                         val sb = StringBuilder()
-                        conv.sendMessageAsync(
-                            Contents.of(
-                                Content.ImageBytes(imageJpegBytes),
-                                Content.Text("Describe everything important in this image."),
-                            ),
-                        ).collect { chunk ->
-                            sb.append(chunk.toString())
+                        try {
+                            val startMs = SystemClock.elapsedRealtime()
+                            conv = readyEngine.createConversation(
+                                ConversationConfig(
+                                    systemInstruction = Contents.of(
+                                        "Describe the image accurately and concisely in 2-4 sentences. " +
+                                            "Mention the app/screen type if it is a screenshot, main subjects/objects, " +
+                                            "layout, and any prominent visible text, numbers, dates, or prices.",
+                                    ),
+                                ),
+                            )
+                            try {
+                                withTimeout(VISION_INFERENCE_TIMEOUT_MS) {
+                                    conv.sendMessageAsync(
+                                        Contents.of(
+                                            Content.ImageBytes(imageJpegBytes),
+                                            Content.Text("Describe everything important in this image."),
+                                        ),
+                                    ).collect { chunk ->
+                                        sb.append(chunk.toString())
+                                        if (sb.length >= VISION_MAX_OUTPUT_CHARS) {
+                                            runCatching { conv.cancelProcess() }
+                                            throw OutputLimitReached()
+                                        }
+                                    }
+                                }
+                            } catch (_: OutputLimitReached) {
+                                Log.w(TAG, "${spec.name} visual caption capped at ${VISION_MAX_OUTPUT_CHARS} chars")
+                            } catch (te: TimeoutCancellationException) {
+                                runCatching { conv.cancelProcess() }
+                                if (sb.isBlank()) throw te
+                                Log.w(TAG, "${spec.name} visual caption timed out after ${VISION_INFERENCE_TIMEOUT_MS}ms; returning partial (${sb.length} chars)")
+                            }
+                            val elapsed = SystemClock.elapsedRealtime() - startMs
+                            val out = sb.toString().trim()
+                            Log.i(TAG, "${spec.name} visual caption finished in ${elapsed}ms (${out.length} chars)")
+                            Result.success(out)
+                        } catch (ce: CancellationException) {
+                            runCatching { conv?.cancelProcess() }
+                            throw ce
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "${spec.name} vision failed: ${t.message}", t)
+                            Result.failure(t)
+                        } finally {
+                            runCatching { conv?.close() }
+                            // Always release 417 MB vision engine immediately before Qwen 3.5 4B loads
+                            closeEngineLocked()
                         }
-                        val elapsed = SystemClock.elapsedRealtime() - startMs
-                        val out = sb.toString().trim()
-                        Log.i(TAG, "${spec.name} visual caption finished in ${elapsed}ms (${out.length} chars)")
-                        Result.success(out)
-                    } catch (ce: CancellationException) {
-                        conv?.cancelProcess()
-                        throw ce
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "${spec.name} vision failed: ${t.message}", t)
-                        Result.failure(t)
-                    } finally {
-                        runCatching { conv?.close() }
-                        // Always release 417 MB vision engine immediately before Qwen 3.5 4B loads
-                        closeEngineLocked()
                     }
                 }
             }
+        } catch (te: TimeoutCancellationException) {
+            Log.w(TAG, "Vision request timed out waiting for engine")
+            Result.failure(IllegalStateException("Vision request timed out"))
         } finally {
+            pendingWaiters.decrementAndGet()
             lastInferenceFinishedElapsedMs = SystemClock.elapsedRealtime()
             activeInferenceCount = (activeInferenceCount - 1).coerceAtLeast(0)
         }
@@ -524,6 +608,8 @@ object LocalLlmManager {
         systemInstruction: String,
         prompt: String,
         imageJpegBytes: ByteArray? = null,
+        isOvernight: Boolean = false,
+        maxOutputChars: Int = DEFAULT_MAX_OUTPUT_CHARS,
     ): Result<String> {
         val visualCaption = if (imageJpegBytes != null && imageJpegBytes.isNotEmpty()) {
             if (activeVisionSpec(context) != null) {
@@ -561,12 +647,34 @@ object LocalLlmManager {
             prompt
         }
 
+        if (pendingWaiters.incrementAndGet() > MAX_PENDING_WAITERS) {
+            pendingWaiters.decrementAndGet()
+            Log.w(TAG, "Rejecting queued LocalLlmManager request (pendingWaiters > $MAX_PENDING_WAITERS)")
+            return Result.failure(IllegalStateException("Local LLM busy; falling back to AICore"))
+        }
+
+        val waitTimeoutMs = if (isOvernight) OVERNIGHT_MUTEX_WAIT_MS else INTERACTIVE_MUTEX_WAIT_MS
+        val inferTimeoutMs = if (isOvernight) OVERNIGHT_INFERENCE_TIMEOUT_MS else INTERACTIVE_INFERENCE_TIMEOUT_MS
+        val effectiveCharLimit = maxOutputChars.coerceIn(256, 8_192)
+
         idleUnloadJob?.cancel()
         idleUnloadJob = null
         activeInferenceCount++
         return try {
-            withContext(engineDispatcher) {
-                mutex.withLock {
+            val acquired = try {
+                withTimeout(waitTimeoutMs) {
+                    mutex.lock()
+                    true
+                }
+            } catch (_: TimeoutCancellationException) {
+                Log.w(TAG, "Timed out after ${waitTimeoutMs}ms waiting for LocalLlmManager lock; falling back")
+                false
+            }
+            if (!acquired) {
+                return Result.failure(IllegalStateException("Local LLM busy; falling back to AICore"))
+            }
+            try {
+                withContext(engineDispatcher) {
                     val appCtx = context.applicationContext
                     val spec = activeDownloadedSpec(appCtx)
                         ?: return@withContext Result.failure(IllegalStateException("No on-device model downloaded in System Intelligence"))
@@ -574,9 +682,10 @@ object LocalLlmManager {
                     val prefs = IndexPreferences(appCtx)
 
                     val readyEngine = ensureEngineLocked(appCtx, spec, file.absolutePath, prefs.localLlmUseGpu, needVision = false)
-                        ?: return@withContext Result.failure(IllegalStateException("Failed to initialize ${spec.name}"))
+                        ?: return@withContext Result.failure(IllegalStateException("Skipped or failed to initialize ${spec.name}"))
 
                     var conv: Conversation? = null
+                    val sb = StringBuilder()
                     try {
                         val startMs = SystemClock.elapsedRealtime()
                         conv = readyEngine.createConversation(
@@ -584,15 +693,32 @@ object LocalLlmManager {
                                 systemInstruction = Contents.of(systemInstruction.ifBlank { "You are a helpful on-device assistant." }),
                             ),
                         )
-                        val sb = StringBuilder()
-                        conv.sendMessageAsync(finalPrompt).collect { chunk ->
-                            sb.append(chunk.toString())
+                        try {
+                            withTimeout(inferTimeoutMs) {
+                                conv.sendMessageAsync(finalPrompt).collect { chunk ->
+                                    sb.append(chunk.toString())
+                                    if (sb.length >= effectiveCharLimit) {
+                                        runCatching { conv.cancelProcess() }
+                                        throw OutputLimitReached()
+                                    }
+                                }
+                            }
+                        } catch (_: OutputLimitReached) {
+                            Log.w(TAG, "${spec.name} output capped at $effectiveCharLimit chars to prevent runaway GPU loop")
+                        } catch (te: TimeoutCancellationException) {
+                            runCatching { conv.cancelProcess() }
+                            val elapsed = SystemClock.elapsedRealtime() - startMs
+                            if (sb.isBlank()) {
+                                Log.w(TAG, "${spec.name} timed out after ${elapsed}ms with empty output")
+                                return@withContext Result.failure(IllegalStateException("${spec.name} inference timed out"))
+                            }
+                            Log.w(TAG, "${spec.name} timed out after ${elapsed}ms; returning partial (${sb.length} chars)")
                         }
                         val elapsed = SystemClock.elapsedRealtime() - startMs
                         Log.i(TAG, "${spec.name} (visualCaption=${!visualCaption.isNullOrBlank()}) inference finished in ${elapsed}ms (${sb.length} chars)")
                         Result.success(sb.toString().trim())
                     } catch (ce: CancellationException) {
-                        conv?.cancelProcess()
+                        runCatching { conv?.cancelProcess() }
                         throw ce
                     } catch (t: Throwable) {
                         Log.w(TAG, "${spec.name} inference failed: ${t.message}", t)
@@ -601,13 +727,18 @@ object LocalLlmManager {
                         runCatching { conv?.close() }
                     }
                 }
+            } finally {
+                mutex.unlock()
             }
         } finally {
+            pendingWaiters.decrementAndGet()
             lastInferenceFinishedElapsedMs = SystemClock.elapsedRealtime()
             activeInferenceCount = (activeInferenceCount - 1).coerceAtLeast(0)
             if (activeInferenceCount == 0) {
-                val charging = com.nessuno6.systemintelligence.worker.NighttimeScheduler.isCharging(context.applicationContext)
-                scheduleIdleUnload(isCharging = charging)
+                val appCtx = context.applicationContext
+                val charging = NighttimeScheduler.isCharging(appCtx)
+                val inUse = NighttimeScheduler.isDeviceInUse(appCtx)
+                scheduleIdleUnload(isCharging = charging, isDeviceInUse = inUse)
             }
         }
     }
@@ -653,12 +784,23 @@ object LocalLlmManager {
 
         val mi = memoryInfo(context)
         val availBeforeMb = mi?.let { it.availMem / (1024L * 1024L) } ?: -1L
-        val minRamMb = if (spec.minBytes < 1_000_000_000L) 900L else MIN_FREE_RAM_MB
-        if (mi != null && (mi.lowMemory || availBeforeMb in 0 until minRamMb)) {
-            Log.w(TAG, "Skipping ${spec.name} init: low available RAM (${availBeforeMb}MB < ${minRamMb}MB); falling back to AICore")
+        val inUse = NighttimeScheduler.isDeviceInUse(context)
+        val thermalStatus = currentThermalStatus(context)
+        val allowed = shouldAllowModelLoad(
+            modelMinBytes = spec.minBytes,
+            availableRamMb = availBeforeMb,
+            lowMemory = mi?.lowMemory == true,
+            isDeviceInUse = inUse,
+            thermalStatus = thermalStatus,
+        )
+        if (!allowed) {
+            Log.w(
+                TAG,
+                "Skipping ${spec.name} init: guard blocked (availRam=${availBeforeMb}MB, lowMem=${mi?.lowMemory}, inUse=$inUse, thermal=$thermalStatus); falling back to AICore",
+            )
             return null
         }
-        Log.i(TAG, "Initializing ${spec.name} (preferGpu=$preferGpu, vision=$needVision, maxNumTokens=$MAX_NUM_TOKENS, availRam=${availBeforeMb}MB)")
+        Log.i(TAG, "Initializing ${spec.name} (preferGpu=$preferGpu, vision=$needVision, maxNumTokens=$MAX_NUM_TOKENS, availRam=${availBeforeMb}MB, inUse=$inUse, thermal=$thermalStatus)")
 
         val isLargeModel = spec.minBytes >= LARGE_MODEL_BYTES
         val textBackends = when {
@@ -712,6 +854,12 @@ object LocalLlmManager {
             }
         }
         return null
+    }
+
+    private fun currentThermalStatus(context: Context): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return PowerManager.THERMAL_STATUS_NONE
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return PowerManager.THERMAL_STATUS_NONE
+        return runCatching { pm.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
     }
 
     private fun closeEngineLocked() {

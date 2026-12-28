@@ -238,6 +238,8 @@ object QwenActionAnalyzer {
         } finally {
             if (mode == ExecutionMode.OVERNIGHT) {
                 LocalLlmManager.unload()
+            } else {
+                LocalLlmManager.unloadIfIdleAsync(respectGracePeriod = false)
             }
         }
         return if (created == 0 && lastError != null) {
@@ -324,26 +326,30 @@ object QwenActionAnalyzer {
         val overnightSpec = LocalLlmManager.activeDownloadedSpec(context)
         return when (mode) {
             ExecutionMode.ON_DEMAND -> {
+                // Interactive on-demand calls prefer AICore Gemini Nano (NPU, ~0 app RAM, <1s)
+                // first so we never allocate ~4 GB of unswappable GPU memory while the user is
+                // actively using their phone. Fall back to LocalLlmManager only if AICore fails.
+                val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
+                if (aiCore.isSuccess) {
+                    return Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
+                }
                 if (overnightSpec != null) {
                     val local = LocalLlmManager.runPromptWithImage(
                         context = context,
                         systemInstruction = systemInstruction,
                         prompt = prompt,
                         imageJpegBytes = imageJpegBytes,
+                        isOvernight = false,
+                        maxOutputChars = 2_048,
                     )
                     if (local.isSuccess) {
                         return Result.success(local.getOrThrow() to overnightSpec.name)
                     }
                 }
-                val aiCore = AiCorePromptEngine.generate(systemInstruction, prompt, maxOutputTokens = 512)
-                if (aiCore.isSuccess) {
-                    Result.success(aiCore.getOrThrow() to "Gemini Nano (AICore)")
-                } else {
-                    Result.failure(
-                        aiCore.exceptionOrNull()
-                            ?: IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
-                    )
-                }
+                Result.failure(
+                    aiCore.exceptionOrNull()
+                        ?: IllegalStateException("Download Qwen 3.5 4B or enable AICore in Settings"),
+                )
             }
             ExecutionMode.OVERNIGHT -> {
                 if (overnightSpec != null) {
@@ -352,6 +358,8 @@ object QwenActionAnalyzer {
                         systemInstruction = systemInstruction,
                         prompt = prompt,
                         imageJpegBytes = imageJpegBytes,
+                        isOvernight = true,
+                        maxOutputChars = 4_096,
                     )
                     if (local.isSuccess) {
                         return Result.success(local.getOrThrow() to overnightSpec.name)

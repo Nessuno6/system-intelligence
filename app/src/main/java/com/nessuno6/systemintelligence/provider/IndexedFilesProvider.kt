@@ -339,9 +339,13 @@ class IndexedFilesProvider : ContentProvider() {
                 }
 
                 val result = runBlocking {
-                    // Use downloaded multimodal Gemma 4 E4B (Vision + Text) whenever requested or charging;
-                    // pass BOTH the image JPEG and high-res OCR text so the model sees visual layout + exact text.
-                    val allowLocalVlm = hasLocalVlm && (preferOvernight || NighttimeScheduler.isCharging(ctx))
+                    // Use the heavy ~4 GB GPU overnight model ONLY when explicitly requested
+                    // (`prefer_overnight = true`) OR while charging AND idle (screen off).
+                    // Never hijack interactive daytime IPC calls onto Qwen 3.5 4B just because
+                    // a USB cable or charger is plugged in — route interactive calls to fast
+                    // AICore Gemini Nano (NPU, ~0 app RAM) instead.
+                    val isChargingIdle = NighttimeScheduler.isCharging(ctx) && !NighttimeScheduler.isDeviceInUse(ctx)
+                    val allowLocalVlm = hasLocalVlm && (preferOvernight || isChargingIdle)
                     if (allowLocalVlm) {
                         val vlmRes = QwenActionAnalyzer.runInference(
                             context = ctx,
@@ -453,9 +457,12 @@ class IndexedFilesProvider : ContentProvider() {
                         val imageBytes = imageB64?.let {
                             runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
                         }
-                        // Prefer local multimodal Gemma 4 E4B Vision first when downloaded on this peer
+                        // Only load the heavy ~4 GB GPU model first for peer offload when the
+                        // screen is off (idle). If the user is actively using this device, prefer
+                        // lightweight AICore NPU first so peer offload never causes UI lag.
                         val localSpec = LocalLlmManager.activeDownloadedSpec(ctx)
-                        if (localSpec != null) {
+                        val allowHeavyLocalFirst = localSpec != null && !NighttimeScheduler.isDeviceInUse(ctx)
+                        if (allowHeavyLocalFirst) {
                             val vlmRes = QwenActionAnalyzer.runInference(
                                 context = ctx,
                                 systemInstruction = system,
@@ -491,7 +498,12 @@ class IndexedFilesProvider : ContentProvider() {
                             context = ctx,
                             systemInstruction = system,
                             prompt = prompt,
-                            mode = QwenActionAnalyzer.ExecutionMode.OVERNIGHT,
+                            mode = if (NighttimeScheduler.isDeviceInUse(ctx)) {
+                                QwenActionAnalyzer.ExecutionMode.ON_DEMAND
+                            } else {
+                                QwenActionAnalyzer.ExecutionMode.OVERNIGHT
+                            },
+                            imageJpegBytes = imageBytes,
                         )
                     }
                     val pair = result.getOrNull()

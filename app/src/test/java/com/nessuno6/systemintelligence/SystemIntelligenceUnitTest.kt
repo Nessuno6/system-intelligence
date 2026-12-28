@@ -1,11 +1,13 @@
 package com.nessuno6.systemintelligence
 
+import android.os.PowerManager
 import com.nessuno6.systemintelligence.backup.EncryptedBackupCodec
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.ProposalStatus
 import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.indexer.DeviceInventory
 import com.nessuno6.systemintelligence.indexer.IndexEstimator
+import com.nessuno6.systemintelligence.npu.LocalLlmManager
 import com.nessuno6.systemintelligence.npu.NpuEmbeddingEngine
 import com.nessuno6.systemintelligence.npu.NpuVendor
 import com.nessuno6.systemintelligence.npu.QwenActionAnalyzer
@@ -240,6 +242,86 @@ class SystemIntelligenceUnitTest {
         assertEquals(
             ProposalStatus.APPROVED to 5000L,
             IndexDatabase.resolveSyncedProposalStatus(ProposalStatus.REJECTED, 2000L, ProposalStatus.APPROVED, 5000L),
+        )
+    }
+
+    @Test
+    fun localLlmGuardsProtectInteractiveRamAndThermals() {
+        val qwenMinBytes = LocalLlmManager.OVERNIGHT_MODEL.minBytes
+        val visionMinBytes = LocalLlmManager.VISION_MODEL.minBytes
+
+        // Interactive use (screen on): block 4 GB GPU model if RAM < 4500 MB or already thermally throttling
+        assertFalse(
+            LocalLlmManager.shouldAllowModelLoad(
+                modelMinBytes = qwenMinBytes,
+                availableRamMb = 3_400L,
+                lowMemory = false,
+                isDeviceInUse = true,
+                thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            ),
+        )
+        assertFalse(
+            LocalLlmManager.shouldAllowModelLoad(
+                modelMinBytes = qwenMinBytes,
+                availableRamMb = 5_500L,
+                lowMemory = false,
+                isDeviceInUse = true,
+                thermalStatus = PowerManager.THERMAL_STATUS_LIGHT,
+            ),
+        )
+        assertTrue(
+            LocalLlmManager.shouldAllowModelLoad(
+                modelMinBytes = qwenMinBytes,
+                availableRamMb = 5_200L,
+                lowMemory = false,
+                isDeviceInUse = true,
+                thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            ),
+        )
+
+        // Screen-off overnight charging: allow at 3000+ MB and light thermals, block at moderate thermals
+        assertTrue(
+            LocalLlmManager.shouldAllowModelLoad(
+                modelMinBytes = qwenMinBytes,
+                availableRamMb = 3_400L,
+                lowMemory = false,
+                isDeviceInUse = false,
+                thermalStatus = PowerManager.THERMAL_STATUS_LIGHT,
+            ),
+        )
+        assertFalse(
+            LocalLlmManager.shouldAllowModelLoad(
+                modelMinBytes = qwenMinBytes,
+                availableRamMb = 5_500L,
+                lowMemory = false,
+                isDeviceInUse = false,
+                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            ),
+        )
+
+        // Lightweight vision model only needs 1000 MB
+        assertTrue(
+            LocalLlmManager.shouldAllowModelLoad(
+                modelMinBytes = visionMinBytes,
+                availableRamMb = 1_500L,
+                lowMemory = false,
+                isDeviceInUse = true,
+                thermalStatus = PowerManager.THERMAL_STATUS_LIGHT,
+            ),
+        )
+
+        // Idle unload delay stays short (15s) whenever user is actively using the phone, even on USB/charger
+        assertEquals(
+            LocalLlmManager.INTERACTIVE_IDLE_UNLOAD_MS,
+            LocalLlmManager.computeIdleUnloadDelayMs(isCharging = true, isDeviceInUse = true),
+        )
+        assertEquals(
+            LocalLlmManager.INTERACTIVE_IDLE_UNLOAD_MS,
+            LocalLlmManager.computeIdleUnloadDelayMs(isCharging = false, isDeviceInUse = true),
+        )
+        assertEquals(
+            LocalLlmManager.BACKGROUND_CHARGING_IDLE_UNLOAD_MS,
+            LocalLlmManager.computeIdleUnloadDelayMs(isCharging = true, isDeviceInUse = false),
         )
     }
 }
