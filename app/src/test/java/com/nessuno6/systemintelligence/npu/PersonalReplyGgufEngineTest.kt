@@ -34,7 +34,7 @@ class PersonalReplyGgufEngineTest {
     fun buildChatMlPrompt_handlesQwen3NonThinkingAndChatMl() {
         val turns = listOf("user" to "Ci sei stasera?")
         val qwen3Prompt = PersonalReplyGgufEngine.buildChatMlPrompt(turns, withEmptyThinkingStub = true)
-        assertTrue(qwen3Prompt.contains("<|im_start|>system\nReply briefly and naturally in my exact texting style.<|im_end|>"))
+        assertTrue(qwen3Prompt.contains("<|im_start|>system\nGenerate one short, relevant chat reply in my exact texting style."))
         assertTrue(qwen3Prompt.endsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
 
         val qwen25Prompt = PersonalReplyGgufEngine.buildChatMlPrompt(turns, withEmptyThinkingStub = false)

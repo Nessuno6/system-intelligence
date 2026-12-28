@@ -124,7 +124,7 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeUsesThink
 }
 
 JNIEXPORT jobjectArray JNICALL
-Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateCandidates(
+Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateCandidatesBytes(
     JNIEnv * env,
     jobject /* thiz */,
     jlong handlePtr,
@@ -135,15 +135,15 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
     jfloat topP,
     jint baseSeed
 ) {
-    jclass stringClass = env->FindClass("java/lang/String");
+    jclass byteArrayClass = env->FindClass("[B");
     auto * handle = reinterpret_cast<LlamaHandle *>(handlePtr);
     if (!handle || !handle->model || !handle->ctx) {
-        return env->NewObjectArray(0, stringClass, nullptr);
+        return env->NewObjectArray(0, byteArrayClass, nullptr);
     }
 
     const std::string prompt = jstring_to_utf8(env, jPrompt);
     if (prompt.empty()) {
-        return env->NewObjectArray(0, stringClass, nullptr);
+        return env->NewObjectArray(0, byteArrayClass, nullptr);
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(handle->model);
@@ -156,7 +156,7 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
     );
     if (n_prompt_needed <= 0) {
         LOGE("nativeGenerateCandidates: prompt tokenization failed (%d)", n_prompt_needed);
-        return env->NewObjectArray(0, stringClass, nullptr);
+        return env->NewObjectArray(0, byteArrayClass, nullptr);
     }
 
     std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt_needed));
@@ -169,13 +169,13 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
             false,
             true) < 0) {
         LOGE("nativeGenerateCandidates: tokenize fill failed");
-        return env->NewObjectArray(0, stringClass, nullptr);
+        return env->NewObjectArray(0, byteArrayClass, nullptr);
     }
 
     const int32_t max_prompt_len = handle->n_ctx - max_tokens_out - 4;
     if (static_cast<int32_t>(prompt_tokens.size()) > max_prompt_len) {
         if (max_prompt_len <= 16) {
-            return env->NewObjectArray(0, stringClass, nullptr);
+            return env->NewObjectArray(0, byteArrayClass, nullptr);
         }
         // Keep the most recent tokens if prompt exceeded context
         prompt_tokens.erase(
@@ -194,7 +194,7 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
     if (llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
         LOGE("nativeGenerateCandidates: prompt prefill failed");
         llama_batch_ext_free(batch);
-        return env->NewObjectArray(0, stringClass, nullptr);
+        return env->NewObjectArray(0, byteArrayClass, nullptr);
     }
 
     std::vector<std::string> results;
@@ -224,7 +224,10 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
         auto sparams = llama_sampler_chain_default_params();
         sparams.no_perf = true;
         llama_sampler * smpl = llama_sampler_chain_init(sparams);
+        // Repetition penalty + min_p prevent grammar errors, nonsense tokens, and rambling loops
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.12f, 0.0f, 0.0f));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
+        llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.08f, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(topP, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
         const uint32_t seed = static_cast<uint32_t>(baseSeed) + static_cast<uint32_t>(c * 9973 + 17);
@@ -244,7 +247,9 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
             if (n_piece > 0) {
                 generated.append(buf, static_cast<size_t>(n_piece));
                 if (generated.find("<|im_end|>") != std::string::npos ||
-                    generated.find("<|im_start|>") != std::string::npos) {
+                    generated.find("<|im_start|>") != std::string::npos ||
+                    generated.find("<|endoftext|>") != std::string::npos ||
+                    generated.find("\n\n") != std::string::npos) {
                     break;
                 }
             }
@@ -263,11 +268,16 @@ Java_com_nessuno6_systemintelligence_npu_PersonalReplyGgufEngine_nativeGenerateC
 
     llama_batch_ext_free(batch);
 
-    jobjectArray jArr = env->NewObjectArray(static_cast<jsize>(results.size()), stringClass, nullptr);
+    // Return raw UTF-8 byte[] arrays (safe for Italian accents & 4-byte emojis; avoids JNI Modified UTF-8 issues)
+    jobjectArray jArr = env->NewObjectArray(static_cast<jsize>(results.size()), byteArrayClass, nullptr);
     for (jsize i = 0; i < static_cast<jsize>(results.size()); ++i) {
-        jstring js = env->NewStringUTF(results[static_cast<size_t>(i)].c_str());
-        env->SetObjectArrayElement(jArr, i, js);
-        env->DeleteLocalRef(js);
+        const std::string & s = results[static_cast<size_t>(i)];
+        jbyteArray jBytes = env->NewByteArray(static_cast<jsize>(s.size()));
+        if (!s.empty()) {
+            env->SetByteArrayRegion(jBytes, 0, static_cast<jsize>(s.size()), reinterpret_cast<const jbyte *>(s.data()));
+        }
+        env->SetObjectArrayElement(jArr, i, jBytes);
+        env->DeleteLocalRef(jBytes);
     }
     return jArr;
 }

@@ -54,9 +54,11 @@ object PersonalReplyGgufEngine {
     private const val TAG = "PersonalReplyGguf"
     private const val MODEL_DIR_NAME = "llm"
     private const val MODEL_FILE_NAME = "personal_smart_reply.gguf"
-    private const val SYSTEM_PROMPT = "Reply briefly and naturally in my exact texting style."
+    private const val SYSTEM_PROMPT =
+        "Generate one short, relevant chat reply in my exact texting style. " +
+            "Directly respond to the latest incoming message in the same language, naturally and concisely."
     private const val MAX_CTX_TOKENS = 512
-    private const val MAX_NEW_TOKENS = 40
+    private const val MAX_NEW_TOKENS = 28
     private const val MAX_REPLY_CHARS = 52
     private const val IDLE_UNLOAD_MS = 45_000L
     private const val TRIM_GRACE_MS = 20_000L
@@ -99,7 +101,7 @@ object PersonalReplyGgufEngine {
 
     private external fun nativeLoadModel(modelPath: String, nCtx: Int, nThreads: Int): Long
     private external fun nativeUsesThinkingTemplate(handle: Long): Boolean
-    private external fun nativeGenerateCandidates(
+    private external fun nativeGenerateCandidatesBytes(
         handle: Long,
         prompt: String,
         numCandidates: Int,
@@ -107,7 +109,7 @@ object PersonalReplyGgufEngine {
         temperature: Float,
         topP: Float,
         baseSeed: Int,
-    ): Array<String>
+    ): Array<ByteArray>
 
     private external fun nativeFreeModel(handle: Long)
 
@@ -279,8 +281,8 @@ object PersonalReplyGgufEngine {
         context: Context,
         transcript: String,
         numCandidates: Int = 3,
-        temperature: Float = 0.75f,
-        topP: Float = 0.90f,
+        temperature: Float = 0.60f,
+        topP: Float = 0.85f,
     ): Pair<String, String>? {
         if (!isEnabledAndPresent(context)) return null
         val appCtx = context.applicationContext
@@ -297,7 +299,7 @@ object PersonalReplyGgufEngine {
                     val prompt = buildChatMlPrompt(turns, usesThinkingTemplate)
                     val startMs = SystemClock.elapsedRealtime()
                     val seed = seedCounter.addAndGet(31)
-                    val rawCandidates = nativeGenerateCandidates(
+                    val rawByteCandidates = nativeGenerateCandidatesBytes(
                         handle = handle,
                         prompt = prompt,
                         numCandidates = (numCandidates + 1).coerceAtMost(5),
@@ -306,9 +308,12 @@ object PersonalReplyGgufEngine {
                         topP = topP,
                         baseSeed = seed,
                     )
+                    val rawCandidates = rawByteCandidates.map { bytes ->
+                        String(bytes, Charsets.UTF_8).replace("\uFFFD", "")
+                    }
                     val elapsedMs = SystemClock.elapsedRealtime() - startMs
 
-                    val distinct = cleanAndDeduplicate(rawCandidates.toList(), numCandidates)
+                    val distinct = cleanAndDeduplicate(rawCandidates, numCandidates)
                     if (distinct.isEmpty()) {
                         Log.w(TAG, "Personal GGUF returned 0 usable replies in ${elapsedMs}ms")
                         return@withContext null
@@ -384,7 +389,7 @@ object PersonalReplyGgufEngine {
         }
 
         val cpuCores = Runtime.getRuntime().availableProcessors()
-        val threads = (cpuCores / 2).coerceIn(2, 6)
+        val threads = (cpuCores - 2).coerceIn(4, 6)
         val t0 = SystemClock.elapsedRealtime()
         val handle = nativeLoadModel(file.absolutePath, MAX_CTX_TOKENS, threads)
         if (handle == 0L) {
@@ -494,7 +499,10 @@ object PersonalReplyGgufEngine {
                 .replace(unclosedThinkRegex, "")
                 .replace(specialTagRegex, "")
                 .replace("\r\n", "\n")
-                .trim()
+                .lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                .orEmpty()
                 .removeSurrounding("\"")
                 .removeSurrounding("'")
                 .replace(Regex("[ \t]+"), " ")
