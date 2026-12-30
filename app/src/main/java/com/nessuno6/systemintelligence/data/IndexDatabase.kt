@@ -830,9 +830,30 @@ class IndexDatabase private constructor(context: Context) :
         includeHidden: Boolean = false,
     ): List<PersonCluster> {
         val all = getAllPeopleWithDescriptors().map { it.first }
-        return all.filter { person ->
-            (includeHidden || !person.isHidden) &&
-                (includeSingleDayUnnamed || person.isNamed || person.distinctDays >= 2)
+        return filterPeople(
+            people = all,
+            includeSingleDayUnnamed = includeSingleDayUnnamed,
+            includeHidden = includeHidden,
+        )
+    }
+
+    fun personExists(personId: Long): Boolean {
+        if (personId <= 0L) return false
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM people WHERE id = ? LIMIT 1",
+            arrayOf(personId.toString()),
+        ).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    fun getPersonAvatarPath(personId: Long): String? {
+        if (personId <= 0L) return null
+        readableDatabase.rawQuery(
+            "SELECT avatar_path FROM people WHERE id = ? LIMIT 1",
+            arrayOf(personId.toString()),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0).orEmpty() else null
         }
     }
 
@@ -1479,26 +1500,39 @@ class IndexDatabase private constructor(context: Context) :
         return out
     }
 
-    fun getPhotosForPerson(personId: Long, limit: Int = 60): List<IndexedItem> {
-        val out = mutableListOf<IndexedItem>()
+    fun getPersonPhotoLinks(personId: Long, limit: Int = 200): List<PersonPhotoLink> {
+        if (personId <= 0L) return emptyList()
+        val out = mutableListOf<PersonPhotoLink>()
         readableDatabase.rawQuery(
             """
-            SELECT i.*, f.frame_time_us FROM indexed_items i
+            SELECT i.*, f.confidence AS face_confidence, f.frame_time_us AS face_frame_time_us
+            FROM indexed_items i
             JOIN photo_faces f ON f.item_id = i.id
             WHERE f.person_id = ?
             ORDER BY i.timestamp_ms DESC
             LIMIT ?
             """.trimIndent(),
-            arrayOf(personId.toString(), limit.toString()),
+            arrayOf(personId.toString(), limit.coerceAtLeast(1).toString()),
         ).use { c ->
-            val frameIdx = c.getColumnIndex("frame_time_us")
+            val confIdx = c.getColumnIndex("face_confidence")
+            val frameIdx = c.getColumnIndex("face_frame_time_us")
             while (c.moveToNext()) {
-                val item = cursorToItem(c, includeEmbedding = false)
+                val rawItem = cursorToItem(c, includeEmbedding = false)
+                val conf = if (confIdx >= 0) c.getFloat(confIdx) else 1.0f
                 val ft = if (frameIdx >= 0) c.getLong(frameIdx) else 0L
-                out += if (ft > 0L) item.copy(videoFrameTimeUs = ft) else item
+                val item = if (ft > 0L) rawItem.copy(videoFrameTimeUs = ft) else rawItem
+                out += PersonPhotoLink(
+                    item = item,
+                    confidence = conf,
+                    frameTimeUs = ft,
+                )
             }
         }
         return out
+    }
+
+    fun getPhotosForPerson(personId: Long, limit: Int = 60): List<IndexedItem> {
+        return getPersonPhotoLinks(personId, limit).map { it.item }
     }
 
     fun setClientAllowed(packageName: String, allowed: Boolean) {
@@ -2396,6 +2430,15 @@ class IndexDatabase private constructor(context: Context) :
                 for (i in out.indices) out[i] /= norm
             }
             return out
+        }
+
+        fun filterPeople(
+            people: List<PersonCluster>,
+            includeSingleDayUnnamed: Boolean = false,
+            includeHidden: Boolean = false,
+        ): List<PersonCluster> = people.filter { person ->
+            (includeHidden || !person.isHidden) &&
+                (includeSingleDayUnnamed || person.isNamed || person.distinctDays >= 2)
         }
 
         fun buildFtsQuery(raw: String): String {

@@ -71,6 +71,12 @@ data class PersonCluster(
     val isHidden: Boolean = false,
 )
 
+data class PersonPhotoLink(
+    val item: IndexedItem,
+    val confidence: Float = 1.0f,
+    val frameTimeUs: Long = 0L,
+)
+
 data class ClientAppRecord(
     val packageName: String,
     val appLabel: String,

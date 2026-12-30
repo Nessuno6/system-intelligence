@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.util.Base64
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -18,6 +19,8 @@ import com.nessuno6.systemintelligence.accounts.ConnectedAccountsManager
 import com.nessuno6.systemintelligence.data.IndexDatabase
 import com.nessuno6.systemintelligence.data.IndexPreferences
 import com.nessuno6.systemintelligence.data.IndexedType
+import com.nessuno6.systemintelligence.data.PersonCluster
+import com.nessuno6.systemintelligence.data.PersonPhotoLink
 import com.nessuno6.systemintelligence.data.ProposedActionKind
 import com.nessuno6.systemintelligence.data.SearchHit
 import com.nessuno6.systemintelligence.indexer.FileDescriptionEngine
@@ -36,6 +39,8 @@ import com.nessuno6.systemintelligence.worker.NighttimeScheduler
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileNotFoundException
 
 /**
  * Exported ContentProvider exposing System Intelligence's unified on-device index
@@ -46,6 +51,9 @@ import java.io.ByteArrayOutputStream
  * - content://com.nessuno6.systemintelligence.provider/search?q=passport&type=FILE&semantic=true&limit=30
  * - content://com.nessuno6.systemintelligence.provider/photos?limit=100
  * - content://com.nessuno6.systemintelligence.provider/stats
+ * - content://com.nessuno6.systemintelligence.provider/people?include_hidden=false&include_single_day=false
+ * - content://com.nessuno6.systemintelligence.provider/person_photos?person_id=1&limit=200
+ * - content://com.nessuno6.systemintelligence.provider/person_avatar/<id> (openFile read-only)
  */
 class IndexedFilesProvider : ContentProvider() {
 
@@ -56,6 +64,9 @@ class IndexedFilesProvider : ContentProvider() {
         addURI(AUTHORITY, "stats", CODE_STATS)
         addURI(AUTHORITY, "describe", CODE_DESCRIBE)
         addURI(AUTHORITY, "people_sync", CODE_PEOPLE_SYNC)
+        addURI(AUTHORITY, "people", CODE_PEOPLE)
+        addURI(AUTHORITY, "person_photos", CODE_PERSON_PHOTOS)
+        addURI(AUTHORITY, "person_avatar/#", CODE_PERSON_AVATAR)
     }
 
     override fun onCreate(): Boolean = true
@@ -111,6 +122,80 @@ class IndexedFilesProvider : ContentProvider() {
                     putInt("matched", res.matched)
                     putInt("created", res.created)
                     putInt("merged", res.merged)
+                }
+            }
+            METHOD_RENAME_PERSON -> {
+                val personId = extras?.getLong("person_id", -1L) ?: -1L
+                val name = extras?.getString("name") ?: arg.orEmpty()
+                val relationship = if (extras != null && extras.containsKey("relationship")) {
+                    extras.getString("relationship")
+                } else {
+                    null
+                }
+                val contactUri = extras?.getString("contact_uri").orEmpty()
+                if (personId <= 0L || !db.personExists(personId)) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putLong("person_id", personId)
+                        putString("error", "Person not found")
+                    }
+                } else if (name.trim().isEmpty() && relationship == null && contactUri.trim().isEmpty()) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putLong("person_id", personId)
+                        putString("error", "Missing rename fields")
+                    }
+                } else {
+                    val resultingId = db.renamePerson(
+                        personId = personId,
+                        rawName = name,
+                        contactUri = contactUri,
+                        relationship = relationship,
+                    )
+                    notifyPeopleChanged(ctx)
+                    Bundle().apply {
+                        putBoolean("ok", true)
+                        putLong("person_id", resultingId)
+                    }
+                }
+            }
+            METHOD_MERGE_PEOPLE -> {
+                val sourcePersonId = extras?.getLong("source_person_id", -1L) ?: -1L
+                val targetPersonId = extras?.getLong("target_person_id", -1L) ?: -1L
+                if (sourcePersonId <= 0L || targetPersonId <= 0L || sourcePersonId == targetPersonId ||
+                    !db.personExists(sourcePersonId) || !db.personExists(targetPersonId)
+                ) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putLong("person_id", targetPersonId)
+                        putString("error", "Invalid source_person_id or target_person_id")
+                    }
+                } else {
+                    val resultingId = db.mergePeople(
+                        sourcePersonId = sourcePersonId,
+                        targetPersonId = targetPersonId,
+                    )
+                    notifyPeopleChanged(ctx)
+                    Bundle().apply {
+                        putBoolean("ok", true)
+                        putLong("person_id", resultingId)
+                    }
+                }
+            }
+            METHOD_SET_PERSON_HIDDEN -> {
+                val personId = extras?.getLong("person_id", -1L) ?: -1L
+                val hidden = extras?.getBoolean("hidden", true) ?: true
+                if (personId <= 0L || !db.personExists(personId)) {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putString("error", "Person not found")
+                    }
+                } else {
+                    db.setPersonHidden(personId, hidden)
+                    notifyPeopleChanged(ctx)
+                    Bundle().apply {
+                        putBoolean("ok", true)
+                    }
                 }
             }
             METHOD_CLASSIFY_NUDGE -> {
@@ -858,7 +943,58 @@ class IndexedFilesProvider : ContentProvider() {
                 }
             }
 
+            CODE_PEOPLE -> {
+                val includeHidden = parseBooleanQueryParam(uri.getQueryParameter("include_hidden"), default = false)
+                val includeSingleDay = parseBooleanQueryParam(uri.getQueryParameter("include_single_day"), default = false)
+                val people = db.getPeople(
+                    includeSingleDayUnnamed = includeSingleDay,
+                    includeHidden = includeHidden,
+                )
+                val facesDir = File(ctx.filesDir, "faces")
+                MatrixCursor(PEOPLE_COLUMNS).apply {
+                    for (person in people) {
+                        addRow(buildPersonRow(person, facesDir))
+                    }
+                }
+            }
+
+            CODE_PERSON_PHOTOS -> {
+                val personId = uri.getQueryParameter("person_id")?.toLongOrNull() ?: -1L
+                val photoLimit = clampPersonPhotosLimit(uri.getQueryParameter("limit"))
+                MatrixCursor(PERSON_PHOTOS_COLUMNS).apply {
+                    if (personId > 0L) {
+                        val links = db.getPersonPhotoLinks(personId = personId, limit = photoLimit)
+                        for (link in links) {
+                            addRow(buildPersonPhotoRow(link))
+                        }
+                    }
+                }
+            }
+
             else -> null
+        }
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+        val ctx = context ?: throw FileNotFoundException("Provider context unavailable")
+        val db = IndexDatabase.getInstance(ctx)
+        val prefs = IndexPreferences(ctx)
+        enforceAccess(ctx, db, prefs)
+
+        if (!isReadOnlyOpenMode(mode)) {
+            throw SecurityException("Read-only access: mode '$mode' is not allowed")
+        }
+
+        return when (matcher.match(uri)) {
+            CODE_PERSON_AVATAR -> {
+                val personId = parsePersonAvatarId(uri.lastPathSegment)
+                    ?: throw FileNotFoundException("Invalid person_avatar URI: $uri")
+                val avatarPath = db.getPersonAvatarPath(personId)
+                val safeFile = resolveSafeAvatarFile(File(ctx.filesDir, "faces"), avatarPath)
+                    ?: throw FileNotFoundException("Avatar not found for person $personId")
+                ParcelFileDescriptor.open(safeFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+            else -> throw FileNotFoundException("Unsupported openFile URI: $uri")
         }
     }
 
@@ -972,6 +1108,9 @@ class IndexedFilesProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String = when (matcher.match(uri)) {
         CODE_STATS -> "vnd.android.cursor.item/vnd.$AUTHORITY.stats"
+        CODE_PEOPLE -> "vnd.android.cursor.dir/vnd.$AUTHORITY.people"
+        CODE_PERSON_PHOTOS -> "vnd.android.cursor.dir/vnd.$AUTHORITY.person_photos"
+        CODE_PERSON_AVATAR -> "image/jpeg"
         else -> "vnd.android.cursor.dir/vnd.$AUTHORITY.items"
     }
 
@@ -1051,9 +1190,18 @@ class IndexedFilesProvider : ContentProvider() {
         private const val CODE_STATS = 4
         private const val CODE_DESCRIBE = 5
         private const val CODE_PEOPLE_SYNC = 6
+        private const val CODE_PEOPLE = 7
+        private const val CODE_PERSON_PHOTOS = 8
+        private const val CODE_PERSON_AVATAR = 9
+
+        const val DEFAULT_PERSON_PHOTOS_LIMIT = 200
+        const val MAX_PERSON_PHOTOS_LIMIT = 2000
 
         const val METHOD_EXPORT_PEOPLE_SYNC = "export_people_sync"
         const val METHOD_IMPORT_PEOPLE_SYNC = "import_people_sync"
+        const val METHOD_RENAME_PERSON = "rename_person"
+        const val METHOD_MERGE_PEOPLE = "merge_people"
+        const val METHOD_SET_PERSON_HIDDEN = "set_person_hidden"
         const val METHOD_EXPORT_INDEX_SYNC = "export_index_sync"
         const val METHOD_IMPORT_INDEX_SYNC = "import_index_sync"
         const val METHOD_GET_COMPUTE_STATUS = "get_compute_status"
@@ -1084,7 +1232,78 @@ class IndexedFilesProvider : ContentProvider() {
         const val ACTION_OPEN_AI_SETTINGS = "com.nessuno6.systemintelligence.ACTION_OPEN_AI_SETTINGS"
         private const val BES_PACKAGE = "com.deangelis.betterecosystemservices"
         private const val BES_INTELLIGENCE_PLUGIN_PACKAGE = "com.deangelis.betterecosystemservices.plugin.intelligence"
-        private val BES_DEVICES_URI: Uri = Uri.parse("content://com.deangelis.betterecosystemservices.devices")
+        private val BES_DEVICES_URI: Uri by lazy { Uri.parse("content://com.deangelis.betterecosystemservices.devices") }
+        val PEOPLE_URI: Uri by lazy { Uri.parse("content://$AUTHORITY/people") }
+        val PERSON_PHOTOS_URI: Uri by lazy { Uri.parse("content://$AUTHORITY/person_photos") }
+
+        fun personAvatarUri(personId: Long): String = "content://$AUTHORITY/person_avatar/$personId"
+
+        fun parseBooleanQueryParam(raw: String?, default: Boolean = false): Boolean = when (raw?.trim()?.lowercase()) {
+            "true", "1" -> true
+            "false", "0" -> false
+            else -> default
+        }
+
+        fun clampPersonPhotosLimit(raw: String?, default: Int = DEFAULT_PERSON_PHOTOS_LIMIT): Int =
+            raw?.trim()?.toIntOrNull()?.coerceIn(1, MAX_PERSON_PHOTOS_LIMIT) ?: default
+
+        fun parsePersonAvatarId(segment: String?): Long? =
+            segment?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+
+        fun isReadOnlyOpenMode(mode: String?): Boolean = mode == "r"
+
+        fun parseMediaStoreId(itemId: String?): Long? {
+            val clean = itemId?.trim().orEmpty()
+            val rawId = when {
+                clean.startsWith("photo:", ignoreCase = true) -> clean.substring(6)
+                clean.startsWith("video:", ignoreCase = true) -> clean.substring(6)
+                else -> return null
+            }
+            return rawId.toLongOrNull()?.takeIf { it > 0L }
+        }
+
+        fun resolveSafeAvatarFile(facesDir: File, avatarPath: String?): File? {
+            val raw = avatarPath?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            val facesCanonical = runCatching { facesDir.canonicalFile }.getOrNull() ?: return null
+            val candidate = runCatching { File(raw).canonicalFile }.getOrNull() ?: return null
+            val facesPath = facesCanonical.toPath()
+            val candidatePath = candidate.toPath()
+            if (candidatePath == facesPath || !candidatePath.startsWith(facesPath)) return null
+            if (!candidate.exists() || !candidate.isFile || candidate.length() <= 0L) return null
+            return candidate
+        }
+
+        fun buildPersonRow(person: PersonCluster, facesDir: File): Array<Any?> {
+            val hasAvatar = resolveSafeAvatarFile(facesDir, person.avatarPath) != null
+            val avatarUri = if (hasAvatar) personAvatarUri(person.id) else ""
+            return arrayOf(
+                person.id,
+                person.name,
+                if (person.isNamed) 1 else 0,
+                person.relationship,
+                if (person.isHidden) 1 else 0,
+                person.photoCount,
+                person.distinctDays,
+                avatarUri,
+                person.avatarScore,
+            )
+        }
+
+        fun buildPersonPhotoRow(link: PersonPhotoLink): Array<Any?> {
+            val item = link.item
+            return arrayOf(
+                item.id,
+                parseMediaStoreId(item.id),
+                item.uri,
+                item.title,
+                item.path,
+                item.mimeType,
+                item.timestampMs,
+                link.confidence,
+                link.frameTimeUs,
+            )
+        }
 
         private fun sendBesBroadcastIfApproved(context: android.content.Context, action: String) {
             val appCtx = context.applicationContext
@@ -1108,6 +1327,9 @@ class IndexedFilesProvider : ContentProvider() {
          * People identity graph changed so it can immediately sync to paired devices.
          */
         fun notifyPeopleChanged(context: android.content.Context) {
+            runCatching {
+                context.applicationContext.contentResolver.notifyChange(PEOPLE_URI, null)
+            }
             sendBesBroadcastIfApproved(context, ACTION_PEOPLE_CHANGED)
         }
 
@@ -1173,6 +1395,30 @@ class IndexedFilesProvider : ContentProvider() {
             "last_run_summary",
             "model_signature",
             "embedding_dim",
+        )
+
+        val PEOPLE_COLUMNS = arrayOf(
+            "id",
+            "name",
+            "is_named",
+            "relationship",
+            "is_hidden",
+            "photo_count",
+            "distinct_days",
+            "avatar_uri",
+            "avatar_score",
+        )
+
+        val PERSON_PHOTOS_COLUMNS = arrayOf(
+            "item_id",
+            "media_id",
+            "uri",
+            "title",
+            "path",
+            "mime_type",
+            "timestamp_ms",
+            "confidence",
+            "frame_time_us",
         )
     }
 }
